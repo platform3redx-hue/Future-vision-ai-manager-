@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">Future Vision</string>
+    <string name="app_subtitle">AI Manager • Ephemeral Drafts &amp; Permanent Telegram</string>
+    <string name="policy_zero_storage">Zero-Storage RAM Only</string>
+    <string name="policy_permanent_tg">Permanent Telegram Post</string>
+    <string name="cd_hero_banner">Future Vision geometric broadcast artwork</string>
+    <string name="cd_policy_info">View strict storage and Telegram permanence policies</string>
+    <string name="cd_verify_channel">Verify Telegram bot and target group</string>
+    <string name="cd_remove_question">Remove question from temporary batch</string>
+</resources>
