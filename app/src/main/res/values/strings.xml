@@ -1,6 +1,5 @@
 <resources>
     <string name="app_name">Future Vision AI Manager</string>
-    <string name="app_subtitle">AI Manager • Ephemeral Drafts &amp; Permanent Telegram</string>
     <string name="policy_zero_storage">Zero-Storage RAM Only</string>
     <string name="policy_permanent_tg">Permanent Telegram Post</string>
     <string name="cd_hero_banner">Future Vision geometric broadcast artwork</string>

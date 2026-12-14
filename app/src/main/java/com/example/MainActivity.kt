@@ -8,6 +8,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.ui.Modifier
+import androidx.core.graphics.toColorInt
 import com.example.ui.ManagerScreen
 import com.example.ui.components.BrandedSplashOverlay
 import com.example.ui.theme.FutureVisionTheme
@@ -17,7 +18,7 @@ class MainActivity : ComponentActivity() {
         setTheme(R.style.Theme_FutureVision)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.parseColor("#081331"))
+            statusBarStyle = SystemBarStyle.dark("#081331".toColorInt())
         )
         setContent {
             FutureVisionTheme {

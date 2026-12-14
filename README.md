@@ -11,7 +11,7 @@ Native Android (Kotlin + Jetpack Compose) educational broadcast manager for gene
 
 ## Build APK Automatically on GitHub
 
-1. Push this project to GitHub (`main` or `master` branch).
+1. Push this project to GitHub (any branch).
 2. In your GitHub repo, open **Settings → Secrets and variables → Actions → New repository secret** and add:
    - `GEMINI_API_KEY`
    - `TELEGRAM_BOT_TOKEN`
@@ -24,7 +24,7 @@ Native Android (Kotlin + Jetpack Compose) educational broadcast manager for gene
 
 ```bash
 # Decode debug keystore if not already present
-base64 -d debug.keystore.base64 > debug.keystore
+tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
 
 # Run policy unit tests
 ./gradlew :app:testDebugUnitTest --tests "com.example.PolicyAndWorkflowUnitTest"

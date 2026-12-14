@@ -2,10 +2,12 @@ name: Build Android APK
 
 on:
   push:
-    branches: [ main, master ]
   pull_request:
-    branches: [ main, master ]
   workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
@@ -24,10 +26,23 @@ jobs:
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
 
+      - name: Accept Android SDK licenses and install SDK 36.1
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SDKMANAGER_BIN="$(command -v sdkmanager || find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+          if [ -z "$SDKMANAGER_BIN" ]; then
+            echo "sdkmanager not found in $SDK_ROOT"
+            exit 1
+          fi
+          mkdir -p "$SDK_ROOT/licenses"
+          yes | "$SDKMANAGER_BIN" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+          "$SDKMANAGER_BIN" --sdk_root="$SDK_ROOT" "platform-tools" "platforms;android-36.1" "build-tools;36.0.0"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Make gradlew executable and prepare debug keystore + .env
+      - name: Prepare gradlew, debug keystore, and .env
         shell: bash
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -36,7 +51,7 @@ jobs:
         run: |
           chmod +x gradlew
           if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+            tr -d '[:space:]' < debug.keystore.base64 | base64 -d > debug.keystore
           elif [ ! -f debug.keystore ]; then
             keytool -genkeypair -v -keystore debug.keystore \
               -storepass android -alias androiddebugkey -keypass android \
@@ -44,16 +59,45 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
-          : > .env
-          [ -n "$GEMINI_API_KEY" ] && echo "GEMINI_API_KEY=$GEMINI_API_KEY" >> .env
-          [ -n "$TELEGRAM_BOT_TOKEN" ] && echo "TELEGRAM_BOT_TOKEN=$TELEGRAM_BOT_TOKEN" >> .env
-          [ -n "$TELEGRAM_CHAT_ID" ] && echo "TELEGRAM_CHAT_ID=$TELEGRAM_CHAT_ID" >> .env
+          python3 - <<'PY'
+          import os
+
+          lines = []
+          if os.path.exists(".env.example"):
+              with open(".env.example", "r", encoding="utf-8") as f:
+                  lines = f.read().splitlines()
+
+          overrides = {
+              k: os.environ.get(k, "").strip()
+              for k in ("GEMINI_API_KEY", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+              if os.environ.get(k, "").strip()
+          }
+
+          written = set()
+          out = []
+          for line in lines:
+              stripped = line.strip()
+              if stripped and not stripped.startswith("#") and "=" in stripped:
+                  key = stripped.split("=", 1)[0].strip()
+                  if key in overrides:
+                      out.append(f"{key}={overrides[key]}")
+                      written.add(key)
+                      continue
+              out.append(line)
+
+          for key, val in overrides.items():
+              if key not in written:
+                  out.append(f"{key}={val}")
+
+          with open(".env", "w", encoding="utf-8") as f:
+              f.write("\n".join(out) + "\n")
+          PY
 
       - name: Run unit tests
-        run: ./gradlew :app:testDebugUnitTest --tests "com.example.PolicyAndWorkflowUnitTest"
+        run: ./gradlew :app:testDebugUnitTest --tests "com.example.PolicyAndWorkflowUnitTest" --tests "com.example.ExampleUnitTest"
 
-      - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug
+      - name: Run Android Lint and build Debug APK
+        run: ./gradlew :app:lintDebug :app:assembleDebug
 
       - name: Build Signed Release APK
         shell: bash
@@ -63,13 +107,14 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           if [ -n "$UPLOAD_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$UPLOAD_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
+            printf '%s' "$UPLOAD_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > my-upload-key.jks
             ./gradlew :app:assembleRelease
           else
             echo "No UPLOAD_KEYSTORE_BASE64 secret configured; generating temporary CI keystore for installable release APK."
             export STORE_PASSWORD="ci_release_keystore_pass"
             export KEY_PASSWORD="ci_release_keystore_pass"
             keytool -genkeypair -v -keystore my-upload-key.jks \
+              -storetype PKCS12 \
               -storepass "$STORE_PASSWORD" -alias upload -keypass "$KEY_PASSWORD" \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -dname "CN=Future Vision CI,O=Future Vision,C=IN"
