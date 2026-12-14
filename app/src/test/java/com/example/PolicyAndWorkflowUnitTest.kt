@@ -1,10 +1,14 @@
 package com.example
 
+import com.example.data.GeminiConfig
 import com.example.data.SendQuizPollRequest
 import com.example.data.TelegramApiService
 import com.example.data.TelegramConfig
+import com.example.data.TelegramMinimalMessage
+import com.example.data.TelegramRepository
 import com.example.model.McqItem
 import com.example.model.NoticeDraft
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -17,8 +21,25 @@ class PolicyAndWorkflowUnitTest {
         assertFalse(methodNames.any { "delete" in it })
         assertFalse(methodNames.any { "edit" in it })
         assertFalse(methodNames.any { "stoppoll" in it })
+        assertTrue(methodNames.contains("getupdates"))
+        assertTrue(methodNames.contains("getchat"))
+        assertTrue(methodNames.contains("getchatmember"))
         assertTrue(methodNames.contains("sendmessage"))
         assertTrue(methodNames.contains("sendpoll"))
+    }
+
+    @Test
+    fun telegramMinimalMessage_doesNotCaptureMessageTextOrPolls() {
+        val fieldNames = TelegramMinimalMessage::class.java.declaredFields.map { it.name.lowercase() }
+        assertFalse(fieldNames.any { "text" in it || "poll" in it || "caption" in it })
+        assertTrue(fieldNames.contains("chat"))
+    }
+
+    @Test
+    fun telegramRepository_formatsBotMembershipStatuses() {
+        assertEquals("Administrator", TelegramRepository.formatMembershipStatus("administrator"))
+        assertEquals("Member", TelegramRepository.formatMembershipStatus("member"))
+        assertEquals("Owner / Creator", TelegramRepository.formatMembershipStatus("creator"))
     }
 
     @Test
@@ -34,6 +55,14 @@ class PolicyAndWorkflowUnitTest {
         val redacted = TelegramConfig.redactSensitive(sample)
         assertFalse(redacted.contains("123456:ABC-DEF_xyz"))
         assertTrue(redacted.contains("bot[REDACTED]"))
+    }
+
+    @Test
+    fun geminiConfig_redactsApiKeysInErrorStrings() {
+        val sample = "Failed with key AIzaSyDummyKey1234567890AbCdEfGhIj"
+        val redacted = GeminiConfig.redactSensitive(sample)
+        assertFalse(redacted.contains("AIzaSyDummyKey1234567890AbCdEfGhIj"))
+        assertTrue(redacted.contains("[REDACTED_GEMINI_KEY]"))
     }
 
     @Test

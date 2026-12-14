@@ -2,9 +2,11 @@ package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +32,8 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.ManageSearch
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Send
@@ -46,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -66,9 +71,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.DiscoveredTelegramGroup
 import com.example.model.WorkflowStage
 import com.example.ui.theme.MidnightNavy
 import com.example.viewmodel.ChannelCheckState
+import com.example.viewmodel.GroupDiscoveryState
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -293,13 +300,19 @@ fun WorkflowStepper(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TelegramChannelCard(
+    isGeminiKeyConfigured: Boolean,
     isBotTokenConfigured: Boolean,
     targetChatId: String,
+    savedGroupName: String,
     onTargetChatIdChange: (String) -> Unit,
     channelCheckState: ChannelCheckState,
-    onVerifyChannel: () -> Unit,
+    groupDiscoveryState: GroupDiscoveryState,
+    onDiscoverGroups: () -> Unit,
+    onSelectGroup: (DiscoveredTelegramGroup) -> Unit,
+    onVerifyGroup: () -> Unit,
     enabled: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -315,73 +328,46 @@ fun TelegramChannelCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Send,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Text(
-                        text = "Telegram Broadcast Target",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                }
-
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = if (isBotTokenConfigured) {
-                        MaterialTheme.colorScheme.tertiaryContainer
-                    } else {
-                        MaterialTheme.colorScheme.secondaryContainer
-                    }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isBotTokenConfigured) {
-                                Icons.Outlined.Lock
-                            } else {
-                                Icons.Rounded.WarningAmber
-                            },
-                            contentDescription = null,
-                            tint = if (isBotTokenConfigured) {
-                                MaterialTheme.colorScheme.onTertiaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            },
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = if (isBotTokenConfigured) "Bot Secret Ready" else "Token Missing",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (isBotTokenConfigured) {
-                                MaterialTheme.colorScheme.onTertiaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSecondaryContainer
-                            }
-                        )
-                    }
-                }
+                Icon(
+                    imageVector = Icons.Rounded.Send,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Text(
+                    text = "Secrets & Telegram Group Discovery",
+                    style = MaterialTheme.typography.titleMedium
+                )
             }
 
-            if (!isBotTokenConfigured) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SecretStatusPill(
+                    label = if (isGeminiKeyConfigured) "Gemini Key Ready" else "Gemini Key Missing",
+                    configured = isGeminiKeyConfigured
+                )
+                SecretStatusPill(
+                    label = if (isBotTokenConfigured) "Bot Token Ready" else "Bot Token Missing",
+                    configured = isBotTokenConfigured
+                )
+            }
+
+            if (!isGeminiKeyConfigured || !isBotTokenConfigured) {
+                val missingNames = buildList {
+                    if (!isGeminiKeyConfigured) add("GEMINI_API_KEY")
+                    if (!isBotTokenConfigured) add("TELEGRAM_BOT_TOKEN")
+                }.joinToString(" & ")
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
                 ) {
                     Text(
-                        text = "Configure TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in the AI Studio Secrets panel so the bot can post permanently to your group.",
+                        text = "Configure $missingNames in the AI Studio Secrets panel, then rebuild the app.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(10.dp)
@@ -389,40 +375,178 @@ fun TelegramChannelCard(
                 }
             }
 
+            if (savedGroupName.isNotBlank() && targetChatId.isNotBlank()) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Groups,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Selected Group: $savedGroupName",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Saved Chat ID: ${targetChatId.trim()}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = targetChatId,
+                onValueChange = onTargetChatIdChange,
+                enabled = enabled,
+                singleLine = true,
+                label = { Text("Target Group / Channel Chat ID") },
+                placeholder = { Text("-1001234567890 or @group") },
+                textStyle = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("target_chat_id_input")
+            )
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                OutlinedTextField(
-                    value = targetChatId,
-                    onValueChange = onTargetChatIdChange,
-                    enabled = enabled,
-                    singleLine = true,
-                    label = { Text("Target Group / Channel ID") },
-                    placeholder = { Text("-1001234567890 or @group") },
-                    textStyle = MaterialTheme.typography.bodyMedium,
+                OutlinedButton(
+                    onClick = onDiscoverGroups,
+                    enabled = enabled && groupDiscoveryState !is GroupDiscoveryState.Loading,
                     modifier = Modifier
                         .weight(1f)
-                        .testTag("target_chat_id_input")
-                )
+                        .height(48.dp)
+                        .testTag("discover_groups_button")
+                ) {
+                    if (groupDiscoveryState is GroupDiscoveryState.Loading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Scanning…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.ManageSearch,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Discover Groups")
+                    }
+                }
 
                 FilledTonalButton(
-                    onClick = onVerifyChannel,
+                    onClick = onVerifyGroup,
                     enabled = enabled && channelCheckState !is ChannelCheckState.Checking,
                     colors = ButtonDefaults.filledTonalButtonColors(),
                     modifier = Modifier
-                        .height(52.dp)
-                        .testTag("verify_channel_button")
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("verify_group_button")
                 ) {
                     if (channelCheckState is ChannelCheckState.Checking) {
                         CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp
                         )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Verifying…")
                     } else {
-                        Text("Verify")
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = stringResource(R.string.cd_verify_channel),
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Verify Group")
                     }
+                }
+            }
+
+            AnimatedVisibility(visible = groupDiscoveryState !is GroupDiscoveryState.Idle) {
+                when (groupDiscoveryState) {
+                    is GroupDiscoveryState.Loaded -> {
+                        if (groupDiscoveryState.groups.isEmpty()) {
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Text(
+                                    text = "No groups found in recent Telegram updates. Ensure the bot is added to your group (e.g. FV Class 11th) and send a group message or re-add the bot, then tap Discover Groups.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(10.dp)
+                                )
+                            }
+                        } else {
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Discovered Telegram Groups (${groupDiscoveryState.groups.size}) — Tap to select & save Chat ID:",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                groupDiscoveryState.groups.forEach { group ->
+                                    val isSelected = targetChatId.trim() == group.chatId
+                                    DiscoveredGroupItemCard(
+                                        group = group,
+                                        isSelected = isSelected,
+                                        onClick = { onSelectGroup(group) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is GroupDiscoveryState.Failed -> {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.errorContainer
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = groupDiscoveryState.message,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+
+                    else -> Unit
                 }
             }
 
@@ -435,21 +559,30 @@ fun TelegramChannelCard(
                             shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.tertiaryContainer
                         ) {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CheckCircle,
-                                    contentDescription = null,
-                                    tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Verified via getChat: $title",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                                    )
+                                }
                                 Text(
-                                    text = "Connected: $botName → $title",
+                                    text = "Chat ID: ${channelCheckState.status.chatId} • $botName Status: ${channelCheckState.status.membershipStatus}",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onTertiaryContainer
                                 )
@@ -487,6 +620,119 @@ fun TelegramChannelCard(
                     else -> Unit
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DiscoveredGroupItemCard(
+    group: DiscoveredTelegramGroup,
+    isSelected: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = if (isSelected) {
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+        } else {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+        },
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 1.dp,
+            color = if (isSelected) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .testTag("discovered_group_${group.chatId}")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = group.groupName,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "Chat ID: ${group.chatId}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Bot Status: ${group.membershipStatusLabel}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            if (isSelected) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Selected group",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SecretStatusPill(
+    label: String,
+    configured: Boolean
+) {
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (configured) {
+            MaterialTheme.colorScheme.tertiaryContainer
+        } else {
+            MaterialTheme.colorScheme.secondaryContainer
+        }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = if (configured) {
+                    Icons.Outlined.Lock
+                } else {
+                    Icons.Rounded.WarningAmber
+                },
+                contentDescription = null,
+                tint = if (configured) {
+                    MaterialTheme.colorScheme.onTertiaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                },
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = if (configured) {
+                    MaterialTheme.colorScheme.onTertiaryContainer
+                } else {
+                    MaterialTheme.colorScheme.onSecondaryContainer
+                }
+            )
         }
     }
 }
@@ -549,7 +795,7 @@ fun PolicyModalSheet(
                 icon = Icons.Outlined.VerifiedUser,
                 title = "Security & Privacy",
                 bullets = listOf(
-                    "Telegram bot tokens stay in build-time secrets and are redacted from error messages.",
+                    "GEMINI_API_KEY and TELEGRAM_BOT_TOKEN are stored via AI Studio Secrets and redacted from error messages.",
                     "AI notice bodies and quiz questions are never written to system logs."
                 )
             )

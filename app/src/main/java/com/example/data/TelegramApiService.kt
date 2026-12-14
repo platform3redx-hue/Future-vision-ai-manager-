@@ -28,7 +28,57 @@ data class TelegramBotUser(
 data class TelegramChatInfo(
     @Json(name = "id") val id: Long,
     @Json(name = "title") val title: String? = null,
-    @Json(name = "type") val type: String? = null
+    @Json(name = "type") val type: String? = null,
+    @Json(name = "username") val username: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TelegramChatMember(
+    @Json(name = "status") val status: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TelegramChatMemberUpdated(
+    @Json(name = "chat") val chat: TelegramChatInfo? = null,
+    @Json(name = "new_chat_member") val newChatMember: TelegramChatMember? = null
+)
+
+/**
+ * Minimal update wrapper for group discovery.
+ * Intentionally excludes message text, captions, and poll payloads.
+ */
+@JsonClass(generateAdapter = true)
+data class TelegramMinimalMessage(
+    @Json(name = "chat") val chat: TelegramChatInfo? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TelegramUpdate(
+    @Json(name = "update_id") val updateId: Long,
+    @Json(name = "message") val message: TelegramMinimalMessage? = null,
+    @Json(name = "edited_message") val editedMessage: TelegramMinimalMessage? = null,
+    @Json(name = "channel_post") val channelPost: TelegramMinimalMessage? = null,
+    @Json(name = "my_chat_member") val myChatMember: TelegramChatMemberUpdated? = null,
+    @Json(name = "chat_member") val chatMember: TelegramChatMemberUpdated? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class GetUpdatesRequest(
+    @Json(name = "limit") val limit: Int = 100,
+    @Json(name = "timeout") val timeout: Int = 0,
+    @Json(name = "allowed_updates") val allowedUpdates: List<String> = listOf(
+        "message",
+        "edited_message",
+        "channel_post",
+        "my_chat_member",
+        "chat_member"
+    )
+)
+
+@JsonClass(generateAdapter = true)
+data class GetChatMemberRequest(
+    @Json(name = "chat_id") val chatId: String,
+    @Json(name = "user_id") val userId: Long
 )
 
 @JsonClass(generateAdapter = true)
@@ -64,8 +114,8 @@ data class InputPollOption(
 )
 
 /**
- * Telegram Bot API service strictly restricted to read-only verification and permanent publishing.
- * Never defines deleteMessage, deleteMessages, editMessageText, or stopPoll.
+ * Telegram Bot API service strictly restricted to read-only discovery/verification
+ * and permanent publishing. Never defines deleteMessage, deleteMessages, editMessageText, or stopPoll.
  */
 interface TelegramApiService {
     @GET("bot{token}/getMe")
@@ -73,11 +123,23 @@ interface TelegramApiService {
         @Path(value = "token", encoded = true) token: String
     ): Response<TelegramResponse<TelegramBotUser>>
 
+    @POST("bot{token}/getUpdates")
+    suspend fun getUpdates(
+        @Path(value = "token", encoded = true) token: String,
+        @Body request: GetUpdatesRequest
+    ): Response<TelegramResponse<List<TelegramUpdate>>>
+
     @POST("bot{token}/getChat")
     suspend fun getChat(
         @Path(value = "token", encoded = true) token: String,
         @Body body: Map<String, String>
     ): Response<TelegramResponse<TelegramChatInfo>>
+
+    @POST("bot{token}/getChatMember")
+    suspend fun getChatMember(
+        @Path(value = "token", encoded = true) token: String,
+        @Body request: GetChatMemberRequest
+    ): Response<TelegramResponse<TelegramChatMember>>
 
     @POST("bot{token}/sendMessage")
     suspend fun sendMessage(

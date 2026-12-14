@@ -19,8 +19,19 @@ private const val TELEGRAM_BASE_URL = "https://api.telegram.org/"
 
 data class TelegramChannelStatus(
     val botUsername: String?,
+    val chatId: String,
     val chatTitle: String?,
-    val chatType: String?
+    val chatType: String?,
+    val membershipStatus: String
+)
+
+data class DiscoveredTelegramGroup(
+    val chatId: String,
+    val groupName: String,
+    val chatType: String,
+    val rawStatus: String,
+    val membershipStatusLabel: String,
+    val isActiveMember: Boolean
 )
 
 class TelegramRepository {
@@ -47,7 +58,118 @@ class TelegramRepository {
         .build()
         .create(TelegramApiService::class.java)
 
-    suspend fun verifyChannel(targetChatId: String): Result<TelegramChannelStatus> =
+    /**
+     * Pure read-only Telegram Group Discovery using getMe, getUpdates, getChat, and getChatMember.
+     * Never sends, edits, or deletes any Telegram messages or polls.
+     */
+    suspend fun discoverBotGroups(): Result<List<DiscoveredTelegramGroup>> =
+        withContext(Dispatchers.IO) {
+            val token = TelegramConfig.botToken()
+            if (!TelegramConfig.isBotTokenConfigured()) {
+                return@withContext Result.failure(
+                    IllegalStateException(
+                        "TELEGRAM_BOT_TOKEN is not configured in AI Studio Secrets."
+                    )
+                )
+            }
+
+            try {
+                val meResp = api.getMe(token)
+                val botUser = parseTelegramResponse(meResp, "Bot identification").getOrElse {
+                    return@withContext Result.failure(it)
+                }
+
+                val updatesResp = api.getUpdates(token, GetUpdatesRequest(limit = 100, timeout = 0))
+                val updates = parseTelegramResponse(updatesResp, "Group discovery").getOrElse {
+                    return@withContext Result.failure(it)
+                }
+
+                val candidateChats = linkedMapOf<Long, Pair<TelegramChatInfo, String?>>()
+                for (update in updates) {
+                    val candidates = listOfNotNull(
+                        update.myChatMember?.chat?.let { chat ->
+                            chat to update.myChatMember.newChatMember?.status
+                        },
+                        update.message?.chat?.let { it to null },
+                        update.editedMessage?.chat?.let { it to null },
+                        update.channelPost?.chat?.let { it to null },
+                        update.chatMember?.chat?.let { chat ->
+                            chat to update.chatMember.newChatMember?.status
+                        }
+                    )
+                    for ((chat, observedStatus) in candidates) {
+                        val type = chat.type.orEmpty().lowercase()
+                        if (type in GROUP_CHAT_TYPES) {
+                            val existing = candidateChats[chat.id]
+                            val mergedStatus = observedStatus ?: existing?.second
+                            candidateChats[chat.id] = chat to mergedStatus
+                        }
+                    }
+                }
+
+                val discoveredGroups = mutableListOf<DiscoveredTelegramGroup>()
+                for ((chatIdLong, pair) in candidateChats) {
+                    val (initialChat, fallbackStatus) = pair
+                    val chatIdStr = chatIdLong.toString()
+
+                    val memberResp = api.getChatMember(
+                        token = token,
+                        request = GetChatMemberRequest(chatId = chatIdStr, userId = botUser.id)
+                    )
+                    val liveStatus = if (memberResp.isSuccessful && memberResp.body()?.ok == true) {
+                        memberResp.body()?.result?.status.orEmpty().lowercase()
+                    } else {
+                        fallbackStatus.orEmpty().lowercase()
+                    }
+
+                    if (liveStatus !in ACTIVE_MEMBER_STATUSES) {
+                        continue
+                    }
+
+                    val chatResp = api.getChat(token, mapOf("chat_id" to chatIdStr))
+                    val liveChat = if (chatResp.isSuccessful && chatResp.body()?.ok == true) {
+                        chatResp.body()?.result ?: initialChat
+                    } else {
+                        initialChat
+                    }
+
+                    val displayTitle = liveChat.title
+                        ?.takeIf { it.isNotBlank() }
+                        ?: liveChat.username?.let { "@$it" }
+                        ?: "Group $chatIdStr"
+
+                    discoveredGroups.add(
+                        DiscoveredTelegramGroup(
+                            chatId = chatIdStr,
+                            groupName = displayTitle,
+                            chatType = liveChat.type.orEmpty().ifBlank { "group" },
+                            rawStatus = liveStatus,
+                            membershipStatusLabel = formatMembershipStatus(liveStatus),
+                            isActiveMember = true
+                        )
+                    )
+                }
+
+                val sorted = discoveredGroups.sortedBy { it.groupName.lowercase() }
+                Log.i(TAG, "Telegram group discovery completed (${sorted.size} active group(s)).")
+                Result.success(sorted)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Telegram group discovery failed: ${e.javaClass.simpleName}")
+                Result.failure(
+                    IllegalStateException(
+                        TelegramConfig.redactSensitive(e.localizedMessage)
+                            .ifBlank { "Unable to retrieve Telegram updates for group discovery." }
+                    )
+                )
+            }
+        }
+
+    /**
+     * Verifies a specific Chat ID using Telegram getChat + getChatMember without sending messages.
+     */
+    suspend fun verifyGroup(targetChatId: String): Result<TelegramChannelStatus> =
         withContext(Dispatchers.IO) {
             val token = TelegramConfig.botToken()
             if (!TelegramConfig.isBotTokenConfigured()) {
@@ -61,7 +183,7 @@ class TelegramRepository {
             if (cleanChatId.isBlank() || cleanChatId == "YOUR_TELEGRAM_CHAT_ID") {
                 return@withContext Result.failure(
                     IllegalStateException(
-                        "Target Telegram Chat ID is missing. Configure TELEGRAM_CHAT_ID in Secrets or enter a group ID."
+                        "Target Telegram Chat ID is missing. Discover a group or enter a Chat ID."
                     )
                 )
             }
@@ -77,18 +199,33 @@ class TelegramRepository {
                     return@withContext Result.failure(it)
                 }
 
-                Log.i(TAG, "Telegram bot and target chat verified.")
+                val memberResp = api.getChatMember(
+                    token = token,
+                    request = GetChatMemberRequest(
+                        chatId = chatInfo.id.toString(),
+                        userId = botUser.id
+                    )
+                )
+                val rawMemberStatus = if (memberResp.isSuccessful && memberResp.body()?.ok == true) {
+                    memberResp.body()?.result?.status.orEmpty().lowercase()
+                } else {
+                    "member"
+                }
+
+                Log.i(TAG, "Telegram bot and target group verified via getChat.")
                 Result.success(
                     TelegramChannelStatus(
                         botUsername = botUser.username,
-                        chatTitle = chatInfo.title,
-                        chatType = chatInfo.type
+                        chatId = chatInfo.id.toString(),
+                        chatTitle = chatInfo.title ?: chatInfo.username?.let { "@$it" },
+                        chatType = chatInfo.type,
+                        membershipStatus = formatMembershipStatus(rawMemberStatus)
                     )
                 )
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Telegram verification failed: ${e.javaClass.simpleName}")
+                Log.e(TAG, "Telegram group verification failed: ${e.javaClass.simpleName}")
                 Result.failure(
                     IllegalStateException(
                         TelegramConfig.redactSensitive(e.localizedMessage)
@@ -263,5 +400,20 @@ class TelegramRepository {
         val cleanMsg = TelegramConfig.redactSensitive(parsedDesc)
             .ifBlank { "$operation failed with HTTP ${response.code()}." }
         return Result.failure(IllegalStateException(cleanMsg))
+    }
+
+    companion object {
+        private val GROUP_CHAT_TYPES = setOf("group", "supergroup", "channel")
+        private val ACTIVE_MEMBER_STATUSES = setOf("creator", "administrator", "member", "restricted")
+
+        fun formatMembershipStatus(rawStatus: String): String = when (rawStatus.lowercase()) {
+            "creator" -> "Owner / Creator"
+            "administrator" -> "Administrator"
+            "member" -> "Member"
+            "restricted" -> "Restricted Member"
+            "left" -> "Left"
+            "kicked" -> "Removed"
+            else -> rawStatus.replaceFirstChar { it.uppercase() }.ifBlank { "Member" }
+        }
     }
 }

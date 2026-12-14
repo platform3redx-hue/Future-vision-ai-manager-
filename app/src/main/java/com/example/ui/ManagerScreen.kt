@@ -58,6 +58,7 @@ fun ManagerScreen(
     val workflowStage by viewModel.workflowStage.collectAsStateWithLifecycle()
     val generationError by viewModel.generationError.collectAsStateWithLifecycle()
     val channelCheckState by viewModel.channelCheckState.collectAsStateWithLifecycle()
+    val groupDiscoveryState by viewModel.groupDiscoveryState.collectAsStateWithLifecycle()
 
     var showPolicySheet by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
@@ -109,11 +110,16 @@ fun ManagerScreen(
                             onOpenPolicySheet = { showPolicySheet = true }
                         )
                         TelegramChannelCard(
+                            isGeminiKeyConfigured = viewModel.isGeminiKeyConfigured,
                             isBotTokenConfigured = viewModel.isBotTokenConfigured,
                             targetChatId = formState.targetChatIdInput,
+                            savedGroupName = formState.savedGroupName,
                             onTargetChatIdChange = viewModel::updateTargetChatId,
                             channelCheckState = channelCheckState,
-                            onVerifyChannel = viewModel::verifyTelegramChannel,
+                            groupDiscoveryState = groupDiscoveryState,
+                            onDiscoverGroups = viewModel::discoverTelegramGroups,
+                            onSelectGroup = viewModel::selectAndSaveDiscoveredGroup,
+                            onVerifyGroup = viewModel::verifyTelegramGroup,
                             enabled = workflowStage !is WorkflowStage.Publishing
                         )
                     }
@@ -151,11 +157,16 @@ fun ManagerScreen(
                     WorkflowStepper(stage = workflowStage)
 
                     TelegramChannelCard(
+                        isGeminiKeyConfigured = viewModel.isGeminiKeyConfigured,
                         isBotTokenConfigured = viewModel.isBotTokenConfigured,
                         targetChatId = formState.targetChatIdInput,
+                        savedGroupName = formState.savedGroupName,
                         onTargetChatIdChange = viewModel::updateTargetChatId,
                         channelCheckState = channelCheckState,
-                        onVerifyChannel = viewModel::verifyTelegramChannel,
+                        groupDiscoveryState = groupDiscoveryState,
+                        onDiscoverGroups = viewModel::discoverTelegramGroups,
+                        onSelectGroup = viewModel::selectAndSaveDiscoveredGroup,
+                        onVerifyGroup = viewModel::verifyTelegramGroup,
                         enabled = workflowStage !is WorkflowStage.Publishing
                     )
 

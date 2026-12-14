@@ -6,190 +6,244 @@ import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
 import com.example.model.QuizDifficulty
 import com.example.model.QuizDraft
-import com.google.firebase.Firebase
-import com.google.firebase.ai.GenerativeModel
-import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.QuotaExceededException
-import com.google.firebase.ai.type.RequestTimeoutException
-import com.google.firebase.ai.type.Schema
-import com.google.firebase.ai.type.ServerException
-import com.google.firebase.ai.type.ThinkingLevel
-import com.google.firebase.ai.type.content
-import com.google.firebase.ai.type.generationConfig
-import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.IOException
+import java.net.SocketTimeoutException
+import java.util.concurrent.TimeUnit
 
 private const val TAG = "AiContentRepo"
+private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 
-private val TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:429|503|504)\\b")
-private val NON_TRANSIENT_HTTP_STATUS_REGEX = Regex("\\b(?:400|401|403)\\b")
-private val TRANSIENT_SERVER_ERROR_PHRASES = listOf(
-    "unavailable",
-    "overloaded",
-    "high demand",
-    "resource exhausted",
-    "resource_exhausted",
-    "quota",
-    "rate limit",
-    "too many requests",
-    "deadline exceeded",
-)
+private class GeminiHttpException(
+    val statusCode: Int,
+    override val message: String
+) : IOException(message)
 
 class AiContentRepository {
 
-    private val noticeSchema = Schema.obj(
-        properties = mapOf(
-            "title" to Schema.string(description = "Clear, concise notice headline (max 90 chars)"),
-            "category" to Schema.enumeration(
-                values = listOf("Academic", "Exam", "Assignment", "Event", "Urgent"),
-                description = "Notice category label"
-            ),
-            "audience" to Schema.string(description = "Intended student/group audience"),
-            "body" to Schema.string(description = "Well-structured educational notice body ready for Telegram"),
-            "actionNote" to Schema.string(description = "Optional deadline, venue, or next step")
-        ),
-        optionalProperties = listOf("actionNote")
-    )
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
-    private val mcqItemSchema = Schema.obj(
-        properties = mapOf(
-            "question" to Schema.string(
-                description = "Clear MCQ question stem strictly under 260 characters for Telegram Polls"
-            ),
-            "options" to Schema.array(
-                items = Schema.string(description = "Answer choice strictly under 90 characters"),
-                description = "Exactly 4 distinct answer choices"
-            ),
-            "correctOptionIndex" to Schema.integer(
-                description = "Zero-based index (0, 1, 2, or 3) of the single correct option"
-            ),
-            "explanation" to Schema.string(
-                description = "Concise explanation of why the answer is correct, strictly under 180 characters"
-            )
-        )
-    )
+    /**
+     * Zero disk cache and zero HTTP body logging so prompts, notice bodies,
+     * quiz questions, and API keys are never persisted or logged.
+     */
+    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .cache(null)
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .build()
 
-    private val quizSchema = Schema.obj(
-        properties = mapOf(
-            "topicTitle" to Schema.string(description = "Short topic title for admin review"),
-            "questions" to Schema.array(
-                items = mcqItemSchema,
-                description = "List of generated educational MCQ items"
-            )
-        )
-    )
-
-    private val noticeInstruction = content {
-        text(
-            "You are Future Vision AI Manager, an academic notice drafter for educational Telegram groups. " +
-                "Draft accurate, clear, student-friendly official notices without filler or markdown fences. " +
-                "Keep the total notice concise (under 1,800 characters) and actionable."
-        )
+    private fun buildNoticeSchemaJson(): JSONObject = JSONObject().apply {
+        put("type", "OBJECT")
+        put("properties", JSONObject().apply {
+            put("title", JSONObject().apply {
+                put("type", "STRING")
+                put("description", "Clear, concise notice headline (max 90 chars)")
+            })
+            put("category", JSONObject().apply {
+                put("type", "STRING")
+                put("enum", JSONArray(listOf("Academic", "Exam", "Assignment", "Event", "Urgent")))
+                put("description", "Notice category label")
+            })
+            put("audience", JSONObject().apply {
+                put("type", "STRING")
+                put("description", "Intended student/group audience")
+            })
+            put("body", JSONObject().apply {
+                put("type", "STRING")
+                put("description", "Well-structured educational notice body ready for Telegram")
+            })
+            put("actionNote", JSONObject().apply {
+                put("type", "STRING")
+                put("description", "Optional deadline, venue, or next step")
+            })
+        })
+        put("required", JSONArray(listOf("title", "category", "audience", "body")))
     }
 
-    private val quizInstruction = content {
-        text(
-            "You are Future Vision AI Manager, an educational assessment designer for Telegram Quiz Polls. " +
-                "Every question MUST be strictly under 260 characters. " +
-                "Every question MUST have exactly 4 answer options, each strictly under 90 characters. " +
-                "Every explanation MUST be strictly under 180 characters. " +
-                "Ensure exactly one option is unambiguously correct and correctOptionIndex matches it (0-3)."
-        )
-    }
-
-    private fun noticeConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = noticeSchema
-        maxOutputTokens = 4096
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
+    private fun buildQuizSchemaJson(): JSONObject = JSONObject().apply {
+        val mcqItemSchema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("question", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "Clear MCQ question stem strictly under 260 characters for Telegram Polls")
+                })
+                put("options", JSONObject().apply {
+                    put("type", "ARRAY")
+                    put("items", JSONObject().apply {
+                        put("type", "STRING")
+                        put("description", "Answer choice strictly under 90 characters")
+                    })
+                    put("description", "Exactly 4 distinct answer choices")
+                })
+                put("correctOptionIndex", JSONObject().apply {
+                    put("type", "INTEGER")
+                    put("description", "Zero-based index (0, 1, 2, or 3) of the single correct option")
+                })
+                put("explanation", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "Concise explanation of why the answer is correct, strictly under 180 characters")
+                })
+            })
+            put("required", JSONArray(listOf("question", "options", "correctOptionIndex", "explanation")))
         }
+
+        put("type", "OBJECT")
+        put("properties", JSONObject().apply {
+            put("topicTitle", JSONObject().apply {
+                put("type", "STRING")
+                put("description", "Short topic title for admin review")
+            })
+            put("questions", JSONObject().apply {
+                put("type", "ARRAY")
+                put("items", mcqItemSchema)
+                put("description", "List of generated educational MCQ items")
+            })
+        })
+        put("required", JSONArray(listOf("topicTitle", "questions")))
     }
 
-    private fun quizConfig(level: ThinkingLevel) = generationConfig {
-        responseMimeType = "application/json"
-        responseSchema = quizSchema
-        maxOutputTokens = 8192
-        thinkingConfig = thinkingConfig {
-            thinkingLevel = level
-        }
+    private fun buildRequestPayload(
+        systemInstruction: String,
+        userPrompt: String,
+        schema: JSONObject,
+        maxOutputTokens: Int,
+        thinkingLevel: String
+    ): JSONObject = JSONObject().apply {
+        put("systemInstruction", JSONObject().apply {
+            put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
+        })
+        put("contents", JSONArray().put(JSONObject().apply {
+            put("role", "user")
+            put("parts", JSONArray().put(JSONObject().put("text", userPrompt)))
+        }))
+        put("generationConfig", JSONObject().apply {
+            put("responseMimeType", "application/json")
+            put("responseSchema", schema)
+            put("maxOutputTokens", maxOutputTokens)
+            put("thinkingConfig", JSONObject().apply {
+                put("thinkingLevel", thinkingLevel)
+            })
+        })
     }
 
-    private val primaryNoticeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = noticeConfig(ThinkingLevel.LOW),
-            systemInstruction = noticeInstruction
-        )
-    }
+    private suspend fun executeGeminiRequest(
+        modelName: String,
+        payload: JSONObject
+    ): String = withContext(Dispatchers.IO) {
+        val apiKey = GeminiConfig.apiKey()
+        val request = Request.Builder()
+            .url("$GEMINI_BASE_URL/$modelName:generateContent")
+            .header("x-goog-api-key", apiKey)
+            .header("Content-Type", "application/json")
+            .post(payload.toString().toRequestBody(jsonMediaType))
+            .build()
 
-    private val fallbackNoticeModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = noticeConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = noticeInstruction
-        )
-    }
-
-    private val primaryQuizModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = PRIMARY_MODEL,
-            generationConfig = quizConfig(ThinkingLevel.LOW),
-            systemInstruction = quizInstruction
-        )
-    }
-
-    private val fallbackQuizModel by lazy {
-        Firebase.ai.generativeModel(
-            modelName = FALLBACK_MODEL,
-            generationConfig = quizConfig(ThinkingLevel.MINIMAL),
-            systemInstruction = quizInstruction
-        )
-    }
-
-    private fun isTransientAiFailure(e: Exception): Boolean {
-        if (e is RequestTimeoutException || e is QuotaExceededException) {
-            return true
-        }
-        if (e is ServerException) {
-            val message = e.message.orEmpty().lowercase()
-            if ("app check" in message || NON_TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message)) {
-                return false
+        okHttpClient.newCall(request).execute().use { response ->
+            val rawBody = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                val apiError = try {
+                    JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
+                } catch (_: Exception) {
+                    ""
+                }
+                val safeMessage = GeminiConfig.redactSensitive(apiError)
+                    .ifBlank { "Gemini API request failed with HTTP ${response.code}." }
+                throw GeminiHttpException(response.code, safeMessage)
             }
-            return TRANSIENT_HTTP_STATUS_REGEX.containsMatchIn(message) ||
-                TRANSIENT_SERVER_ERROR_PHRASES.any { phrase -> phrase in message }
+
+            val json = JSONObject(rawBody)
+            val candidates = json.optJSONArray("candidates")
+                ?: throw IllegalStateException("Gemini returned no candidates.")
+            if (candidates.length() == 0) {
+                throw IllegalStateException("Gemini returned an empty candidate list.")
+            }
+            val parts = candidates.getJSONObject(0)
+                .optJSONObject("content")
+                ?.optJSONArray("parts")
+                ?: throw IllegalStateException("Gemini returned no response parts.")
+
+            val textBuilder = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val part = parts.getJSONObject(i)
+                if (!part.optBoolean("thought", false) && part.has("text")) {
+                    textBuilder.append(part.optString("text"))
+                }
+            }
+            textBuilder.toString()
         }
-        return false
     }
 
-    private suspend fun <T> runWithFallback(
-        primary: GenerativeModel,
-        fallback: GenerativeModel,
-        block: suspend (GenerativeModel) -> T
-    ): T {
+    private fun isTransientFailure(e: Exception): Boolean = when (e) {
+        is SocketTimeoutException -> true
+        is GeminiHttpException -> e.statusCode in setOf(429, 503, 504)
+        else -> false
+    }
+
+    private suspend fun generateJsonWithFallback(
+        systemInstruction: String,
+        userPrompt: String,
+        schema: JSONObject,
+        maxOutputTokens: Int
+    ): String {
+        if (!GeminiConfig.isConfigured()) {
+            throw IllegalStateException(
+                "GEMINI_API_KEY is not configured. Add it in the AI Studio Secrets panel and rebuild."
+            )
+        }
+
+        val primaryPayload = buildRequestPayload(
+            systemInstruction = systemInstruction,
+            userPrompt = userPrompt,
+            schema = schema,
+            maxOutputTokens = maxOutputTokens,
+            thinkingLevel = "LOW"
+        )
+        val fallbackPayload = buildRequestPayload(
+            systemInstruction = systemInstruction,
+            userPrompt = userPrompt,
+            schema = schema,
+            maxOutputTokens = maxOutputTokens,
+            thinkingLevel = "MINIMAL"
+        )
+
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+            return withTimeout(PRIMARY_TIMEOUT_MS) {
+                executeGeminiRequest(PRIMARY_MODEL, primaryPayload)
+            }
         } catch (e: TimeoutCancellationException) {
             currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary AI model timed out; failing over to fallback model.")
+            Log.w(TAG, "Primary Gemini model timed out; failing over to fallback.")
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+            if (!isTransientFailure(e)) {
                 throw e
             }
-            Log.w(TAG, "Primary AI model hit transient error; failing over to fallback model.")
+            Log.w(TAG, "Primary Gemini model hit transient error; failing over to fallback.")
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+
+        return withTimeout(FALLBACK_TIMEOUT_MS) {
+            executeGeminiRequest(FALLBACK_MODEL, fallbackPayload)
+        }
     }
 
     suspend fun generateNotice(
@@ -197,6 +251,10 @@ class AiContentRepository {
         category: NoticeCategory,
         audience: String
     ): NoticeDraft {
+        val instruction = "You are Future Vision AI Manager, an academic notice drafter for educational Telegram groups. " +
+            "Draft accurate, clear, student-friendly official notices without filler or markdown fences. " +
+            "Keep the total notice concise (under 1,800 characters) and actionable."
+
         val prompt = buildString {
             append("Draft an educational notice.\n")
             append("Category: ${category.label}\n")
@@ -206,13 +264,12 @@ class AiContentRepository {
             append("Details / Prompt: ${topic.trim()}")
         }
 
-        val jsonString = runWithFallback(primaryNoticeModel, fallbackNoticeModel) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
-            }
-            buffer.toString()
-        }
+        val jsonString = generateJsonWithFallback(
+            systemInstruction = instruction,
+            userPrompt = prompt,
+            schema = buildNoticeSchemaJson(),
+            maxOutputTokens = 4096
+        )
 
         if (jsonString.isBlank()) {
             throw IllegalStateException("AI returned an empty notice response.")
@@ -246,6 +303,12 @@ class AiContentRepository {
         questionCount: Int
     ): QuizDraft {
         val clampedCount = questionCount.coerceIn(1, 5)
+        val instruction = "You are Future Vision AI Manager, an educational assessment designer for Telegram Quiz Polls. " +
+            "Every question MUST be strictly under 260 characters. " +
+            "Every question MUST have exactly 4 answer options, each strictly under 90 characters. " +
+            "Every explanation MUST be strictly under 180 characters. " +
+            "Ensure exactly one option is unambiguously correct and correctOptionIndex matches it (0-3)."
+
         val prompt = buildString {
             append("Generate exactly $clampedCount multiple-choice quiz question(s).\n")
             append("Difficulty: ${difficulty.label}\n")
@@ -253,13 +316,12 @@ class AiContentRepository {
             append("Remember Telegram Quiz Poll limits: question < 260 chars, 4 options each < 90 chars, explanation < 180 chars.")
         }
 
-        val jsonString = runWithFallback(primaryQuizModel, fallbackQuizModel) { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                buffer.append(chunk.text.orEmpty())
-            }
-            buffer.toString()
-        }
+        val jsonString = generateJsonWithFallback(
+            systemInstruction = instruction,
+            userPrompt = prompt,
+            schema = buildQuizSchemaJson(),
+            maxOutputTokens = 8192
+        )
 
         if (jsonString.isBlank()) {
             throw IllegalStateException("AI returned an empty MCQ response.")

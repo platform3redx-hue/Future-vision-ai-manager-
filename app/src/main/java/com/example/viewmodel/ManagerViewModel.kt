@@ -1,9 +1,13 @@
 package com.example.viewmodel
 
+import android.app.Application
 import android.util.Log
-import androidx.lifecycle.ViewModel
+import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AiContentRepository
+import com.example.data.ConnectionSettingsStore
+import com.example.data.DiscoveredTelegramGroup
+import com.example.data.GeminiConfig
 import com.example.data.TelegramChannelStatus
 import com.example.data.TelegramConfig
 import com.example.data.TelegramRepository
@@ -21,6 +25,7 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
@@ -37,7 +42,8 @@ data class ComposerFormState(
         TelegramConfig.defaultChatId()
     } else {
         ""
-    }
+    },
+    val savedGroupName: String = ""
 )
 
 sealed interface ChannelCheckState {
@@ -47,21 +53,32 @@ sealed interface ChannelCheckState {
     data class Failed(val message: String) : ChannelCheckState
 }
 
+sealed interface GroupDiscoveryState {
+    data object Idle : GroupDiscoveryState
+    data object Loading : GroupDiscoveryState
+    data class Loaded(val groups: List<DiscoveredTelegramGroup>) : GroupDiscoveryState
+    data class Failed(val message: String) : GroupDiscoveryState
+}
+
 /**
- * Purely in-memory ViewModel.
- * Never uses SavedStateHandle, Room, Firestore, DataStore, SharedPreferences, or disk cache.
- * Process close/restart leaves zero recoverable draft data.
+ * Generated content drafts remain purely in RAM (never SavedStateHandle, Room, Firestore, or disk cache).
+ * Only the non-sensitive selected Telegram Group Chat ID connection setting is persisted via DataStore.
  */
 class ManagerViewModel(
-    private val aiRepository: AiContentRepository = AiContentRepository(),
-    private val telegramRepository: TelegramRepository = TelegramRepository()
-) : ViewModel() {
+    application: Application
+) : AndroidViewModel(application) {
+
+    private val aiRepository = AiContentRepository()
+    private val telegramRepository = TelegramRepository()
+    private val connectionStore = ConnectionSettingsStore(application.applicationContext)
 
     private val _formState = MutableStateFlow(ComposerFormState())
     val formState: StateFlow<ComposerFormState> = _formState.asStateFlow()
 
     private val _workflowStage = MutableStateFlow<WorkflowStage>(WorkflowStage.Compose)
-    val workflowStage: StateFlow<WorkflowStage> = _workflowStage.asStateFlow()
+    val workflowStage: StateFlow<WorkflowStage> = _workflowState()
+
+    private fun _workflowState() = _workflowStage.asStateFlow()
 
     private val _generationError = MutableStateFlow<String?>(null)
     val generationError: StateFlow<String?> = _generationError.asStateFlow()
@@ -69,8 +86,28 @@ class ManagerViewModel(
     private val _channelCheckState = MutableStateFlow<ChannelCheckState>(ChannelCheckState.Idle)
     val channelCheckState: StateFlow<ChannelCheckState> = _channelCheckState.asStateFlow()
 
+    private val _groupDiscoveryState = MutableStateFlow<GroupDiscoveryState>(GroupDiscoveryState.Idle)
+    val groupDiscoveryState: StateFlow<GroupDiscoveryState> = _groupDiscoveryState.asStateFlow()
+
     val isBotTokenConfigured: Boolean
         get() = TelegramConfig.isBotTokenConfigured()
+
+    val isGeminiKeyConfigured: Boolean
+        get() = GeminiConfig.isConfigured()
+
+    init {
+        viewModelScope.launch {
+            val saved = connectionStore.savedConnection.first()
+            if (saved.chatId.isNotBlank()) {
+                _formState.update {
+                    it.copy(
+                        targetChatIdInput = saved.chatId,
+                        savedGroupName = saved.groupName
+                    )
+                }
+            }
+        }
+    }
 
     fun selectContentType(type: ContentType) {
         _formState.update { it.copy(contentType = type) }
@@ -99,21 +136,68 @@ class ManagerViewModel(
     }
 
     fun updateTargetChatId(chatId: String) {
-        _formState.update { it.copy(targetChatIdInput = chatId) }
+        _formState.update {
+            it.copy(
+                targetChatIdInput = chatId,
+                savedGroupName = if (chatId.trim() == it.targetChatIdInput.trim()) it.savedGroupName else ""
+            )
+        }
         _channelCheckState.value = ChannelCheckState.Idle
     }
 
-    fun verifyTelegramChannel() {
+    fun discoverTelegramGroups() {
+        viewModelScope.launch {
+            _groupDiscoveryState.value = GroupDiscoveryState.Loading
+            telegramRepository.discoverBotGroups()
+                .onSuccess { groups ->
+                    _groupDiscoveryState.value = GroupDiscoveryState.Loaded(groups)
+                }
+                .onFailure { err ->
+                    _groupDiscoveryState.value = GroupDiscoveryState.Failed(
+                        err.localizedMessage ?: "Unable to discover Telegram groups."
+                    )
+                }
+        }
+    }
+
+    fun selectAndSaveDiscoveredGroup(group: DiscoveredTelegramGroup) {
+        _formState.update {
+            it.copy(
+                targetChatIdInput = group.chatId,
+                savedGroupName = group.groupName
+            )
+        }
+        _channelCheckState.value = ChannelCheckState.Idle
+        viewModelScope.launch {
+            connectionStore.saveSelectedGroup(
+                chatId = group.chatId,
+                groupName = group.groupName
+            )
+        }
+    }
+
+    fun verifyTelegramGroup() {
         val chatId = _formState.value.targetChatIdInput.trim()
         viewModelScope.launch {
             _channelCheckState.value = ChannelCheckState.Checking
-            telegramRepository.verifyChannel(chatId)
+            telegramRepository.verifyGroup(chatId)
                 .onSuccess { status ->
+                    val verifiedTitle = status.chatTitle.orEmpty()
+                    _formState.update {
+                        it.copy(
+                            targetChatIdInput = status.chatId,
+                            savedGroupName = verifiedTitle
+                        )
+                    }
+                    connectionStore.saveSelectedGroup(
+                        chatId = status.chatId,
+                        groupName = verifiedTitle
+                    )
                     _channelCheckState.value = ChannelCheckState.Verified(status)
                 }
                 .onFailure { err ->
                     _channelCheckState.value = ChannelCheckState.Failed(
-                        err.localizedMessage ?: "Telegram channel verification failed."
+                        err.localizedMessage ?: "Telegram group verification failed."
                     )
                 }
         }
@@ -158,8 +242,8 @@ class ManagerViewModel(
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "AI generation failed: ${e.javaClass.simpleName}")
-                _generationError.value = e.localizedMessage
-                    ?: "Failed to generate content. Check Firebase connection and try again."
+                _generationError.value = GeminiConfig.redactSensitive(e.localizedMessage)
+                    .ifBlank { "Failed to generate content. Check GEMINI_API_KEY and internet connection." }
                 _workflowStage.value = WorkflowStage.Compose
             }
         }
@@ -187,7 +271,6 @@ class ManagerViewModel(
             else -> return
         }
         if (currentDraft is EphemeralDraft.Quiz && index in currentDraft.draft.items.indices) {
-            // Do not edit items already posted to Telegram permanently
             if (index in currentDraft.publishedItemIndices) return
             val updatedItems = currentDraft.draft.items.toMutableList()
             updatedItems[index] = transform(updatedItems[index])
@@ -234,10 +317,6 @@ class ManagerViewModel(
         _workflowStage.value = stage.copy(adminConfirmed = confirmed)
     }
 
-    /**
-     * Immediately discards temporary draft from application memory.
-     * Never calls Telegram delete APIs.
-     */
     fun rejectAndClearDraft() {
         _workflowStage.value = WorkflowStage.Compose
         _generationError.value = null
@@ -267,7 +346,6 @@ class ManagerViewModel(
                     )
                     telegramRepository.publishNotice(chatId, draftToPublish.draft)
                         .onSuccess { msgId ->
-                            // Verify success -> immediately clear temporary content from memory
                             clearAfterSuccessfulPublish(
                                 PublishReceipt(
                                     contentType = ContentType.NOTICE,
@@ -277,7 +355,6 @@ class ManagerViewModel(
                             )
                         }
                         .onFailure { err ->
-                            // Never clear content before successful publishing
                             _workflowStage.value = WorkflowStage.PublishFailed(
                                 draft = draftToPublish,
                                 errorMessage = err.localizedMessage ?: "Telegram publishing failed."
@@ -308,7 +385,6 @@ class ManagerViewModel(
                             alreadyPublished.add(index)
                         } else {
                             val err = result.exceptionOrNull()
-                            // Preserve remaining unpublished content in RAM for safe retry without duplicating posted polls
                             _workflowStage.value = WorkflowStage.PublishFailed(
                                 draft = draftToPublish.copy(publishedItemIndices = alreadyPublished.toSet()),
                                 errorMessage = err?.localizedMessage
@@ -318,7 +394,6 @@ class ManagerViewModel(
                         }
                     }
 
-                    // All items verified published -> immediately clear temporary content from memory
                     clearAfterSuccessfulPublish(
                         PublishReceipt(
                             contentType = ContentType.MCQ_QUIZ,
@@ -332,7 +407,6 @@ class ManagerViewModel(
     }
 
     private fun clearAfterSuccessfulPublish(receipt: PublishReceipt) {
-        // Clear prompt and all generated content from memory; retain only non-content receipt
         _formState.update { it.copy(topicPrompt = "") }
         _generationError.value = null
         _workflowStage.value = WorkflowStage.PublishedAndCleared(receipt)
