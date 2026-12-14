@@ -22,6 +22,6 @@ dependencyResolutionManagement {
   }
 }
 
-rootProject.name = "Future Vision"
+rootProject.name = "Future Vision AI Manager"
 
 include(":app")

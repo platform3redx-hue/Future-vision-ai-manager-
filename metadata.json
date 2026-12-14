@@ -1,5 +1,5 @@
 {
-  "name": "Future Vision",
+  "name": "Future Vision AI Manager",
   "description": "Ephemeral AI-powered educational notice and MCQ generator with admin approval and permanent Telegram group publishing.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
