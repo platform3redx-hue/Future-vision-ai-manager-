@@ -7,17 +7,18 @@ Native Android (Kotlin + Jetpack Compose) educational broadcast manager for gene
 - **Strict Ephemeral Storage**: Generated notices, MCQs, and polls live only in RAM during preview and admin approval. They are cleared immediately after verified Telegram publishing or rejection. No notice/question history or database is stored.
 - **Permanent Telegram Publishing**: Never calls `deleteMessage`, `deleteMessages`, `editMessageText`, or poll expiration timers.
 - **Non-Sensitive Group Connection Only**: Selecting a discovered Telegram group (e.g. `FV Class 11th`) saves only its Chat ID and group name via DataStore Preferences.
-- **Zero Secret Exposure**: `GEMINI_API_KEY` and `TELEGRAM_BOT_TOKEN` are injected via `.env` / AI Studio Secrets (`BuildConfig`) and redacted from logs and error messages.
+- **Zero Secret Exposure**: `GEMINI_API_KEY` and `TELEGRAM_BOT_TOKEN` are injected via `.env` / AI Studio Secrets / GitHub Secrets (`BuildConfig`) and redacted from logs and error messages.
 
-## Configuration
+## Build APK Automatically on GitHub
 
-Copy `.env.example` to `.env` (never commit `.env`) or configure these in **AI Studio Secrets** / **GitHub Repository Secrets**:
-
-```properties
-GEMINI_API_KEY=your_gemini_api_key
-TELEGRAM_BOT_TOKEN=your_telegram_bot_token
-TELEGRAM_CHAT_ID=your_default_chat_id
-```
+1. Push this project to GitHub (`main` or `master` branch).
+2. In your GitHub repo, open **Settings → Secrets and variables → Actions → New repository secret** and add:
+   - `GEMINI_API_KEY`
+   - `TELEGRAM_BOT_TOKEN`
+   - `TELEGRAM_CHAT_ID` *(optional default group ID)*
+   - *(Optional for Play Store / persistent release signing)*: `UPLOAD_KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`
+3. Open the **Actions** tab → **Build Android APK** (runs automatically on push, or click **Run workflow**).
+4. Once finished, download **future-vision-ai-manager-debug-apk** or **future-vision-ai-manager-release-apk** from the workflow run's **Artifacts** section.
 
 ## Build APK Locally
 
@@ -31,6 +32,6 @@ base64 -d debug.keystore.base64 > debug.keystore
 # Build Debug APK
 ./gradlew :app:assembleDebug
 
-# Build Signed Release APK (requires upload keystore)
+# Build Signed Release APK
 KEYSTORE_PATH=/path/to/my-upload-key.jks STORE_PASSWORD=... KEY_PASSWORD=... ./gradlew :app:assembleRelease
 ```
