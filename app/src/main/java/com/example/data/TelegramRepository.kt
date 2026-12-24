@@ -1,6 +1,7 @@
 package com.example.data
 
 import android.util.Log
+import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeDraft
 import com.squareup.moshi.Moshi
@@ -9,7 +10,10 @@ import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
@@ -33,6 +37,23 @@ data class DiscoveredTelegramGroup(
     val rawStatus: String,
     val membershipStatusLabel: String,
     val isActiveMember: Boolean
+)
+
+data class PublishedPollResult(
+    val messageId: Long,
+    val pollId: String
+)
+
+data class PollAnswerBatch(
+    val answers: List<TelegramPollAnswer>,
+    val nextOffset: Long?,
+    val rawUpdateCount: Int
+)
+
+data class PublishedNoticeResult(
+    val messageId: Long,
+    val sentAsPhoto: Boolean,
+    val followUpSent: Boolean = false
 )
 
 class TelegramRepository {
@@ -293,10 +314,116 @@ class TelegramRepository {
         }
     }
 
+    /**
+     * Publishes an approved Notice with an AI-generated poster via Telegram sendPhoto.
+     * Preserves the full caption: if it fits within Telegram's 1,024-char photo caption limit,
+     * sends it in one message; otherwise sends a clean header caption followed by the full notice text.
+     */
+    suspend fun publishNoticePhoto(
+        targetChatId: String,
+        notice: NoticeDraft,
+        poster: GeneratedPoster
+    ): Result<PublishedNoticeResult> = withContext(Dispatchers.IO) {
+        val tokenError = TelegramConfig.botTokenValidationError()
+        if (tokenError != null) {
+            return@withContext Result.failure(IllegalStateException(tokenError))
+        }
+        val cleanChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        if (poster.imageBytes.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Generated poster image is empty."))
+        }
+
+        val fullText = notice.toTelegramMessageText()
+        if (fullText.length > 4096) {
+            return@withContext Result.failure(
+                IllegalArgumentException(
+                    "Notice exceeds Telegram's 4,096-character message limit (${fullText.length} chars)."
+                )
+            )
+        }
+
+        val (captionText, needsFollowUp) = notice.toTelegramPhotoCaption()
+        val textPlainMedia = "text/plain; charset=utf-8".toMediaType()
+        val imageMedia = try {
+            poster.mimeType.ifBlank { "image/jpeg" }.toMediaType()
+        } catch (_: Exception) {
+            "image/jpeg".toMediaType()
+        }
+
+        val chatIdPart = cleanChatId.toRequestBody(textPlainMedia)
+        val captionPart = captionText.takeIf { it.isNotBlank() }?.toRequestBody(textPlainMedia)
+        val photoPart = MultipartBody.Part.createFormData(
+            name = "photo",
+            filename = "notice_poster.${poster.fileExtension}",
+            body = poster.imageBytes.toRequestBody(imageMedia)
+        )
+
+        try {
+            val response = api.sendPhoto(
+                url = TelegramConfig.buildEndpointUrl("sendPhoto"),
+                chatId = chatIdPart,
+                photo = photoPart,
+                caption = captionPart
+            )
+            val result = parseTelegramResponse(
+                response = response,
+                operation = "Notice photo publish",
+                resolveBotUsernameOnAccessError = true
+            ).getOrElse {
+                return@withContext Result.failure(it)
+            }
+
+            var followUpSent = false
+            if (needsFollowUp) {
+                val followUpResp = api.sendMessage(
+                    url = TelegramConfig.buildEndpointUrl("sendMessage"),
+                    request = SendMessageRequest(
+                        chatId = cleanChatId,
+                        text = fullText,
+                        disableWebPagePreview = true
+                    )
+                )
+                parseTelegramResponse(
+                    response = followUpResp,
+                    operation = "Notice full-text follow-up",
+                    resolveBotUsernameOnAccessError = true
+                ).getOrElse { err ->
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "Poster sent (Message #${result.messageId}), but full notice follow-up failed: ${err.localizedMessage}"
+                        )
+                    )
+                }
+                followUpSent = true
+            }
+
+            Log.i(TAG, "Notice poster published permanently to Telegram via sendPhoto (HTTP ${response.code()}).")
+            Result.success(
+                PublishedNoticeResult(
+                    messageId = result.messageId,
+                    sentAsPhoto = true,
+                    followUpSent = followUpSent
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Notice photo publish failed: ${e.javaClass.simpleName}")
+            Result.failure(
+                IllegalStateException(
+                    TelegramConfig.redactSensitive(e.localizedMessage)
+                        .ifBlank { "Network error while publishing notice poster to Telegram." }
+                )
+            )
+        }
+    }
+
     suspend fun publishMcqPoll(
         targetChatId: String,
         mcq: McqItem
-    ): Result<Long> = withContext(Dispatchers.IO) {
+    ): Result<PublishedPollResult> = withContext(Dispatchers.IO) {
         val tokenError = TelegramConfig.botTokenValidationError()
         if (tokenError != null) {
             return@withContext Result.failure(IllegalStateException(tokenError))
@@ -340,7 +467,7 @@ class TelegramRepository {
                     type = "quiz",
                     correctOptionId = mcq.correctOptionIndex,
                     explanation = cleanExplanation,
-                    isAnonymous = true
+                    isAnonymous = false
                 )
             )
             val result = parseTelegramResponse(
@@ -350,8 +477,14 @@ class TelegramRepository {
             ).getOrElse {
                 return@withContext Result.failure(it)
             }
+            val pollId = result.poll?.id.orEmpty().ifBlank { "msg_${result.messageId}" }
             Log.i(TAG, "MCQ poll published permanently to Telegram (HTTP ${response.code()}).")
-            Result.success(result.messageId)
+            Result.success(
+                PublishedPollResult(
+                    messageId = result.messageId,
+                    pollId = pollId
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -364,6 +497,62 @@ class TelegramRepository {
             )
         }
     }
+
+    /**
+     * Fetches Telegram poll_answer updates directly via Bot API without Firebase.
+     * Uses the tracked offset so student answers are processed incrementally without double-counting.
+     * Never sends, edits, or deletes any Telegram messages or polls.
+     */
+    suspend fun fetchPollAnswers(offset: Long?): Result<PollAnswerBatch> =
+        withContext(Dispatchers.IO) {
+            val tokenError = TelegramConfig.botTokenValidationError()
+            if (tokenError != null) {
+                return@withContext Result.failure(IllegalStateException(tokenError))
+            }
+
+            try {
+                val updatesResp = api.getUpdates(
+                    url = TelegramConfig.buildEndpointUrl("getUpdates"),
+                    request = GetUpdatesRequest(
+                        offset = offset,
+                        limit = 100,
+                        timeout = 0,
+                        allowedUpdates = listOf("poll_answer")
+                    )
+                )
+                val updates = parseTelegramResponse(
+                    response = updatesResp,
+                    operation = "Live poll result sync"
+                ).getOrElse {
+                    return@withContext Result.failure(it)
+                }
+
+                val answers = updates.mapNotNull { it.pollAnswer }
+                val nextOffset = if (updates.isNotEmpty()) {
+                    updates.maxOf { it.updateId } + 1L
+                } else {
+                    offset
+                }
+                Log.i(TAG, "Fetched ${answers.size} poll_answer update(s) from Telegram.")
+                Result.success(
+                    PollAnswerBatch(
+                        answers = answers,
+                        nextOffset = nextOffset,
+                        rawUpdateCount = updates.size
+                    )
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Poll answer sync failed: ${e.javaClass.simpleName}")
+                Result.failure(
+                    IllegalStateException(
+                        TelegramConfig.redactSensitive(e.localizedMessage)
+                            .ifBlank { "Network error while syncing poll answers from Telegram." }
+                    )
+                )
+            }
+        }
 
     private suspend fun fetchBotUsernameQuietly(): String? = try {
         val resp = api.getMe(TelegramConfig.buildEndpointUrl("getMe"))

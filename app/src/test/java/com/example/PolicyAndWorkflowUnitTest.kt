@@ -200,4 +200,156 @@ class PolicyAndWorkflowUnitTest {
         assertTrue(formatted.contains("Tomorrow's lab moves to Room 302."))
         assertTrue(formatted.contains("Bring laptops by 2 PM."))
     }
+
+    @Test
+    fun sendQuizPollRequest_defaultsToNonAnonymous() {
+        val req = SendQuizPollRequest(
+            chatId = "-1003710793935",
+            question = "What is the powerhouse of the cell?",
+            options = listOf(
+                com.example.data.InputPollOption("Nucleus"),
+                com.example.data.InputPollOption("Mitochondria")
+            ),
+            correctOptionId = 1
+        )
+        assertFalse(req.isAnonymous)
+    }
+
+    @Test
+    fun telegramModels_parsePollIdAndPollAnswerViaMoshi() {
+        val moshi = com.squareup.moshi.Moshi.Builder()
+            .addLast(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory())
+            .build()
+
+        val msgAdapter = moshi.adapter(com.example.data.TelegramMessageResult::class.java)
+        val msg = msgAdapter.fromJson("""{"message_id":42,"poll":{"id":"5938471290123"}}""")
+        assertEquals(42L, msg?.messageId)
+        assertEquals("5938471290123", msg?.poll?.id)
+
+        val updateAdapter = moshi.adapter(com.example.data.TelegramUpdate::class.java)
+        val update = updateAdapter.fromJson(
+            """{"update_id":101,"poll_answer":{"poll_id":"5938471290123","user":{"id":777,"first_name":"Aarav","last_name":"Sharma","username":"aarav_s"},"option_ids":[1]}}"""
+        )
+        assertEquals(101L, update?.updateId)
+        assertEquals("5938471290123", update?.pollAnswer?.pollId)
+        assertEquals(777L, update?.pollAnswer?.user?.id)
+        assertEquals("Aarav", update?.pollAnswer?.user?.firstName)
+        assertEquals("Sharma", update?.pollAnswer?.user?.lastName)
+        assertEquals("aarav_s", update?.pollAnswer?.user?.username)
+        assertEquals(listOf(1), update?.pollAnswer?.optionIds)
+    }
+
+    @Test
+    fun pollLeaderboardCalculator_computesFiltersSortsAndFormats() {
+        val polls = listOf(
+            com.example.model.PublishedPollRecord(
+                pollId = "p1",
+                topicName = "Biology Ch 1",
+                questionText = "Powerhouse of cell?",
+                options = listOf("Ribosome", "Mitochondria"),
+                correctOptionId = 1,
+                publishedAtEpochMs = 100L
+            ),
+            com.example.model.PublishedPollRecord(
+                pollId = "p2",
+                topicName = "Biology Ch 1",
+                questionText = "Basic unit of life?",
+                options = listOf("Cell", "Atom"),
+                correctOptionId = 0,
+                publishedAtEpochMs = 200L
+            ),
+            com.example.model.PublishedPollRecord(
+                pollId = "p3",
+                topicName = "Physics Ch 1",
+                questionText = "SI unit of force?",
+                options = listOf("Joule", "Newton"),
+                correctOptionId = 1,
+                publishedAtEpochMs = 300L
+            )
+        )
+        val answers = listOf(
+            com.example.model.StudentAnswerRecord("p1", "Biology Ch 1", 10L, "Riya", "riya_k", listOf(1), true, 1000L),
+            com.example.model.StudentAnswerRecord("p2", "Biology Ch 1", 10L, "Riya", "riya_k", listOf(0), true, 1001L),
+            com.example.model.StudentAnswerRecord("p1", "Biology Ch 1", 20L, "Aman", "", listOf(0), false, 1002L),
+            com.example.model.StudentAnswerRecord("p2", "Biology Ch 1", 20L, "Aman", "", listOf(0), true, 1003L),
+            com.example.model.StudentAnswerRecord("p3", "Physics Ch 1", 20L, "Aman", "", listOf(1), true, 1004L)
+        )
+
+        val topics = com.example.model.PollLeaderboardCalculator.availableTopics(polls, answers)
+        assertEquals(listOf("All Quizzes", "Physics Ch 1", "Biology Ch 1"), topics)
+
+        val (bioSummary, bioRows) = com.example.model.PollLeaderboardCalculator.compute(
+            polls, answers, "Biology Ch 1"
+        )
+        assertEquals(2, bioSummary.totalQuestionsPublished)
+        assertEquals(2, bioSummary.totalUniqueStudents)
+        assertEquals(2, bioSummary.highestScore)
+        assertEquals("Riya", bioRows[0].name)
+        assertEquals(1, bioRows[0].rank)
+        assertEquals(100, bioRows[0].accuracyPercent)
+        assertEquals("Aman", bioRows[1].name)
+        assertEquals(2, bioRows[1].rank)
+        assertEquals(1, bioRows[1].correctCount)
+        assertEquals(1, bioRows[1].wrongCount)
+        assertEquals(50, bioRows[1].accuracyPercent)
+        assertTrue(bioRows[1].breakdowns[0].selectedOptionText.startsWith("A)"))
+        assertTrue(bioRows[1].breakdowns[0].correctOptionText.startsWith("B)"))
+
+        val formatted = com.example.model.PollLeaderboardCalculator.formatLeaderboardForTelegram(
+            "Biology Ch 1", bioSummary, bioRows
+        )
+        assertTrue(formatted.contains("Biology Ch 1"))
+        assertTrue(formatted.contains("🥇 Riya (@riya_k) — 2/2 (100%)"))
+        assertTrue(formatted.contains("🥈 Aman — 1/2 (50%)"))
+    }
+
+    @Test
+    fun telegramApiService_exposesSendPhotoAndStillBlocksDelete() {
+        val methodNames = TelegramApiService::class.java.declaredMethods.map { it.name.lowercase() }
+        assertTrue(methodNames.contains("sendphoto"))
+        assertFalse(methodNames.any { "delete" in it || "edit" in it || "stoppoll" in it })
+    }
+
+    @Test
+    fun noticeDraft_handlesPhotoCaptionLimitAndPosterExtension() {
+        val shortNotice = NoticeDraft(
+            title = "Holiday Notice",
+            category = "Event",
+            audience = "All Students",
+            body = "College remains closed tomorrow.",
+            actionNote = "Classes resume Monday."
+        )
+        val (shortCaption, shortNeedsFollowUp) = shortNotice.toTelegramPhotoCaption()
+        assertFalse(shortNeedsFollowUp)
+        assertEquals(shortNotice.toTelegramMessageText(), shortCaption)
+
+        val longNotice = shortNotice.copy(body = "Detail ".repeat(200))
+        val (longCaption, longNeedsFollowUp) = longNotice.toTelegramPhotoCaption()
+        assertTrue(longNeedsFollowUp)
+        assertTrue(longCaption.length <= NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT)
+        assertTrue(longCaption.contains("Holiday Notice"))
+
+        val pngPoster = com.example.model.GeneratedPoster(byteArrayOf(1, 2, 3), "image/png", "test")
+        val jpgPoster = com.example.model.GeneratedPoster(byteArrayOf(1, 2, 3), "image/jpeg", "test")
+        assertEquals("png", pngPoster.fileExtension)
+        assertEquals("jpg", jpgPoster.fileExtension)
+    }
+
+    @Test
+    fun quizSourceImage_andExtractedConcepts_workCorrectly() {
+        val imgA = com.example.model.QuizSourceImage(byteArrayOf(10, 20, 30), "image/jpeg", "notes.jpg")
+        val imgB = com.example.model.QuizSourceImage(byteArrayOf(10, 20, 30), "image/jpeg", "notes.jpg")
+        assertEquals(imgA, imgB)
+        assertEquals(imgA.hashCode(), imgB.hashCode())
+
+        val draft = com.example.model.QuizDraft(
+            topicTitle = "Cell Biology",
+            items = listOf(
+                McqItem("Basic unit of life?", listOf("Atom", "Cell", "Tissue", "Organ"), 1, "Cells form tissues.")
+            ),
+            extractedConcepts = "Cell theory, organelles, and prokaryotic vs eukaryotic structure."
+        )
+        assertEquals("Cell Biology", draft.topicTitle)
+        assertTrue(draft.extractedConcepts.contains("Cell theory"))
+    }
 }

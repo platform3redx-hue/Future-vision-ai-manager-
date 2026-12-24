@@ -1,6 +1,7 @@
 package com.example.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -8,17 +9,26 @@ import com.example.data.AiContentRepository
 import com.example.data.ConnectionSettingsStore
 import com.example.data.DiscoveredTelegramGroup
 import com.example.data.GeminiConfig
+import com.example.data.ImageCompressionHelper
+import com.example.data.PollResultsStore
 import com.example.data.TelegramChannelStatus
 import com.example.data.TelegramConfig
 import com.example.data.TelegramRepository
 import com.example.model.ContentType
 import com.example.model.EphemeralDraft
+import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
+import com.example.model.PollLeaderboardCalculator
+import com.example.model.PollResultsSummary
+import com.example.model.PublishedPollRecord
 import com.example.model.PublishReceipt
 import com.example.model.QuizDifficulty
 import com.example.model.QuizDraft
+import com.example.model.QuizSourceImage
+import com.example.model.StudentLeaderboardRow
+import com.example.model.TOPIC_ALL_QUIZZES
 import com.example.model.WorkflowStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
@@ -45,7 +55,8 @@ data class ComposerFormState(
     } else {
         ""
     },
-    val savedGroupName: String = ""
+    val savedGroupName: String = "",
+    val posterPrompt: String = ""
 )
 
 sealed interface ChannelCheckState {
@@ -62,9 +73,28 @@ sealed interface GroupDiscoveryState {
     data class Failed(val message: String) : GroupDiscoveryState
 }
 
+enum class StudioTab(val label: String) {
+    BROADCAST("Broadcast Studio"),
+    CHECK_DETAILS("Check Details")
+}
+
+data class PollResultsUiState(
+    val selectedTopic: String = TOPIC_ALL_QUIZZES,
+    val availableTopics: List<String> = listOf(TOPIC_ALL_QUIZZES),
+    val summary: PollResultsSummary = PollResultsSummary(),
+    val leaderboard: List<StudentLeaderboardRow> = emptyList(),
+    val totalPublishedPolls: Int = 0,
+    val totalSyncedAnswers: Int = 0,
+    val lastPollAnswerOffset: Long? = null,
+    val isSyncing: Boolean = false,
+    val syncStatusMessage: String? = null,
+    val syncError: String? = null
+)
+
 /**
  * Generated content drafts remain purely in RAM (never SavedStateHandle, Room, Firestore, or disk cache).
- * Only the non-sensitive selected Telegram Group Chat ID connection setting is persisted via DataStore.
+ * Only the non-sensitive Telegram Group Chat ID and published Quiz Poll tracking data (no Firebase)
+ * are stored locally via DataStore for the Check Details leaderboard.
  */
 class ManagerViewModel(
     application: Application
@@ -73,6 +103,7 @@ class ManagerViewModel(
     private val aiRepository = AiContentRepository()
     private val telegramRepository = TelegramRepository()
     private val connectionStore = ConnectionSettingsStore(application.applicationContext)
+    private val pollResultsStore = PollResultsStore(application.applicationContext)
 
     private val _formState = MutableStateFlow(ComposerFormState())
     val formState: StateFlow<ComposerFormState> = _formState.asStateFlow()
@@ -85,11 +116,38 @@ class ManagerViewModel(
     private val _generationError = MutableStateFlow<String?>(null)
     val generationError: StateFlow<String?> = _generationError.asStateFlow()
 
+    private val _composerPoster = MutableStateFlow<GeneratedPoster?>(null)
+    val composerPoster: StateFlow<GeneratedPoster?> = _composerPoster.asStateFlow()
+
+    private val _isGeneratingPoster = MutableStateFlow(false)
+    val isGeneratingPoster: StateFlow<Boolean> = _isGeneratingPoster.asStateFlow()
+
+    private val _posterError = MutableStateFlow<String?>(null)
+    val posterError: StateFlow<String?> = _posterError.asStateFlow()
+
+    private val _quizSourceImage = MutableStateFlow<QuizSourceImage?>(null)
+    val quizSourceImage: StateFlow<QuizSourceImage?> = _quizSourceImage.asStateFlow()
+
+    private val _isLoadingSourceImage = MutableStateFlow(false)
+    val isLoadingSourceImage: StateFlow<Boolean> = _isLoadingSourceImage.asStateFlow()
+
+    private val _sourceImageError = MutableStateFlow<String?>(null)
+    val sourceImageError: StateFlow<String?> = _sourceImageError.asStateFlow()
+
     private val _channelCheckState = MutableStateFlow<ChannelCheckState>(ChannelCheckState.Idle)
     val channelCheckState: StateFlow<ChannelCheckState> = _channelCheckState.asStateFlow()
 
     private val _groupDiscoveryState = MutableStateFlow<GroupDiscoveryState>(GroupDiscoveryState.Idle)
     val groupDiscoveryState: StateFlow<GroupDiscoveryState> = _groupDiscoveryState.asStateFlow()
+
+    private val _activeTab = MutableStateFlow(StudioTab.BROADCAST)
+    val activeTab: StateFlow<StudioTab> = _activeTab.asStateFlow()
+
+    private val _pollResultsState = MutableStateFlow(PollResultsUiState())
+    val pollResultsState: StateFlow<PollResultsUiState> = _pollResultsState.asStateFlow()
+
+    private var latestSnapshotPolls: List<PublishedPollRecord> = emptyList()
+    private var latestSnapshotAnswers: List<com.example.model.StudentAnswerRecord> = emptyList()
 
     val isBotTokenConfigured: Boolean
         get() = TelegramConfig.isBotTokenConfigured()
@@ -112,6 +170,124 @@ class ManagerViewModel(
                 }
             }
         }
+        viewModelScope.launch {
+            pollResultsStore.snapshot.collect { snap ->
+                latestSnapshotPolls = snap.publishedPolls
+                latestSnapshotAnswers = snap.studentAnswers
+                val topics = PollLeaderboardCalculator.availableTopics(
+                    polls = snap.publishedPolls,
+                    answers = snap.studentAnswers
+                )
+                val currentTopic = _pollResultsState.value.selectedTopic
+                val effectiveTopic = if (currentTopic in topics) currentTopic else TOPIC_ALL_QUIZZES
+                val (summary, leaderboard) = PollLeaderboardCalculator.compute(
+                    polls = snap.publishedPolls,
+                    answers = snap.studentAnswers,
+                    selectedTopic = effectiveTopic
+                )
+                _pollResultsState.update {
+                    it.copy(
+                        selectedTopic = effectiveTopic,
+                        availableTopics = topics,
+                        summary = summary,
+                        leaderboard = leaderboard,
+                        totalPublishedPolls = snap.publishedPolls.size,
+                        totalSyncedAnswers = snap.studentAnswers.size,
+                        lastPollAnswerOffset = snap.lastPollAnswerOffset
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectTab(tab: StudioTab) {
+        _activeTab.value = tab
+    }
+
+    fun selectResultsTopic(topic: String) {
+        val (summary, leaderboard) = PollLeaderboardCalculator.compute(
+            polls = latestSnapshotPolls,
+            answers = latestSnapshotAnswers,
+            selectedTopic = topic
+        )
+        _pollResultsState.update {
+            it.copy(
+                selectedTopic = topic,
+                summary = summary,
+                leaderboard = leaderboard
+            )
+        }
+    }
+
+    fun syncLivePollResults() {
+        if (_pollResultsState.value.isSyncing) return
+        viewModelScope.launch {
+            _pollResultsState.update {
+                it.copy(
+                    isSyncing = true,
+                    syncError = null,
+                    syncStatusMessage = null
+                )
+            }
+            val currentOffset = _pollResultsState.value.lastPollAnswerOffset
+            telegramRepository.fetchPollAnswers(currentOffset)
+                .onSuccess { batch ->
+                    val applied = pollResultsStore.applyPollAnswerBatch(
+                        answers = batch.answers,
+                        nextOffset = batch.nextOffset
+                    )
+                    val statusMsg = when {
+                        applied > 0 -> "Synced $applied student response(s) from Telegram."
+                        batch.rawUpdateCount > 0 -> "Checked ${batch.rawUpdateCount} update(s); no new quiz votes found."
+                        else -> "Up to date — no new poll answers waiting in Telegram."
+                    }
+                    _pollResultsState.update {
+                        it.copy(
+                            isSyncing = false,
+                            syncStatusMessage = statusMsg,
+                            syncError = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _pollResultsState.update {
+                        it.copy(
+                            isSyncing = false,
+                            syncStatusMessage = null,
+                            syncError = err.localizedMessage
+                                ?: "Unable to sync poll answers from Telegram."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun deleteResultsData(selectedTopicOnly: Boolean) {
+        viewModelScope.launch {
+            val target = if (selectedTopicOnly) _pollResultsState.value.selectedTopic else TOPIC_ALL_QUIZZES
+            pollResultsStore.deleteTopicData(target)
+            val msg = if (target == TOPIC_ALL_QUIZZES) {
+                "Cleared all local quiz tracking records (Telegram polls remain untouched)."
+            } else {
+                "Deleted local tracking data for \"$target\" (Telegram polls remain untouched)."
+            }
+            _pollResultsState.update {
+                it.copy(
+                    selectedTopic = if (selectedTopicOnly) TOPIC_ALL_QUIZZES else it.selectedTopic,
+                    syncStatusMessage = msg,
+                    syncError = null
+                )
+            }
+        }
+    }
+
+    fun formatCurrentLeaderboardForTelegram(): String {
+        val state = _pollResultsState.value
+        return PollLeaderboardCalculator.formatLeaderboardForTelegram(
+            topicLabel = state.selectedTopic,
+            summary = state.summary,
+            leaderboard = state.leaderboard
+        )
     }
 
     fun selectContentType(type: ContentType) {
@@ -217,14 +393,123 @@ class ManagerViewModel(
         }
     }
 
+    fun updatePosterPrompt(value: String) {
+        _formState.update { it.copy(posterPrompt = value) }
+        _posterError.value = null
+    }
+
+    fun generateNoticePoster() {
+        val currentPrompt = _formState.value.posterPrompt.trim()
+        if (currentPrompt.isBlank()) {
+            _posterError.value = "Enter an AI Poster Prompt to generate a visual poster."
+            return
+        }
+        if (_isGeneratingPoster.value) return
+
+        val stage = _workflowStage.value
+        val existingNotice = when (stage) {
+            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            else -> null
+        }
+
+        _isGeneratingPoster.value = true
+        _posterError.value = null
+
+        viewModelScope.launch {
+            try {
+                val poster = aiRepository.generatePoster(
+                    prompt = currentPrompt,
+                    noticeTitleHint = existingNotice?.title ?: _formState.value.topicPrompt.trim().take(80),
+                    categoryHint = existingNotice?.category ?: _formState.value.noticeCategory.label
+                )
+                _composerPoster.value = poster
+
+                // Also attach directly if user is currently editing a Notice draft in Preview
+                val liveStage = _workflowStage.value
+                val liveNoticeDraft = when (liveStage) {
+                    is WorkflowStage.TemporaryPreview -> liveStage.draft as? EphemeralDraft.Notice
+                    is WorkflowStage.PublishFailed -> liveStage.draft as? EphemeralDraft.Notice
+                    else -> null
+                }
+                if (liveNoticeDraft != null) {
+                    _workflowStage.value = WorkflowStage.TemporaryPreview(
+                        EphemeralDraft.Notice(liveNoticeDraft.draft.copy(poster = poster))
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "AI poster generation failed: ${e.javaClass.simpleName}")
+                _posterError.value = GeminiConfig.redactSensitive(e.localizedMessage)
+                    .ifBlank { "Unable to generate poster. Check GEMINI_API_KEY and try again." }
+            } finally {
+                _isGeneratingPoster.value = false
+            }
+        }
+    }
+
+    fun removeNoticePoster() {
+        _composerPoster.value = null
+        _posterError.value = null
+        val stage = _workflowStage.value
+        val noticeDraft = when (stage) {
+            is WorkflowStage.TemporaryPreview -> stage.draft as? EphemeralDraft.Notice
+            is WorkflowStage.PublishFailed -> stage.draft as? EphemeralDraft.Notice
+            else -> null
+        }
+        if (noticeDraft != null) {
+            _workflowStage.value = WorkflowStage.TemporaryPreview(
+                EphemeralDraft.Notice(noticeDraft.draft.copy(poster = null))
+            )
+        }
+    }
+
+    fun attachQuizSourceImage(uri: Uri) {
+        if (_isLoadingSourceImage.value) return
+        _isLoadingSourceImage.value = true
+        _sourceImageError.value = null
+        _generationError.value = null
+
+        viewModelScope.launch {
+            ImageCompressionHelper.loadQuizSourceImage(getApplication(), uri)
+                .onSuccess { source ->
+                    _quizSourceImage.value = source
+                    _sourceImageError.value = null
+                }
+                .onFailure { err ->
+                    _sourceImageError.value = err.localizedMessage
+                        ?: "Could not load selected image."
+                }
+            _isLoadingSourceImage.value = false
+        }
+    }
+
+    fun removeQuizSourceImage() {
+        _quizSourceImage.value = null
+        _sourceImageError.value = null
+    }
+
     fun generateDraft() {
         val currentForm = _formState.value
-        if (currentForm.topicPrompt.isBlank()) {
-            _generationError.value = "Please enter a topic or instructions for AI generation."
+        val activeSourceImage = if (currentForm.contentType == ContentType.MCQ_QUIZ) {
+            _quizSourceImage.value
+        } else {
+            null
+        }
+
+        if (currentForm.topicPrompt.isBlank() && activeSourceImage == null) {
+            _generationError.value = if (currentForm.contentType == ContentType.MCQ_QUIZ) {
+                "Enter a quiz topic or upload an image (JPEG/PNG) for AI Vision extraction."
+            } else {
+                "Please enter a topic or instructions for AI generation."
+            }
             return
         }
 
         _generationError.value = null
+        _posterError.value = null
+        _sourceImageError.value = null
         _workflowStage.value = WorkflowStage.Generating(currentForm.contentType)
 
         viewModelScope.launch {
@@ -236,14 +521,43 @@ class ManagerViewModel(
                             category = currentForm.noticeCategory,
                             audience = currentForm.audience
                         )
-                        EphemeralDraft.Notice(notice)
+                        // Attach already-generated poster, or generate one if user supplied a poster prompt
+                        val attachedPoster = _composerPoster.value ?: if (currentForm.posterPrompt.isNotBlank()) {
+                            try {
+                                val generated = aiRepository.generatePoster(
+                                    prompt = currentForm.posterPrompt,
+                                    noticeTitleHint = notice.title,
+                                    categoryHint = notice.category
+                                )
+                                _composerPoster.value = generated
+                                generated
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                _posterError.value = GeminiConfig.redactSensitive(e.localizedMessage)
+                                    .ifBlank { "Poster could not be generated; you can retry in Preview." }
+                                null
+                            }
+                        } else {
+                            null
+                        }
+                        EphemeralDraft.Notice(notice.copy(poster = attachedPoster))
                     }
                     ContentType.MCQ_QUIZ -> {
-                        val quiz = aiRepository.generateQuiz(
-                            topic = currentForm.topicPrompt,
-                            difficulty = currentForm.quizDifficulty,
-                            questionCount = currentForm.quizQuestionCount
-                        )
+                        val quiz = if (activeSourceImage != null) {
+                            aiRepository.generateQuizFromImage(
+                                sourceImage = activeSourceImage,
+                                optionalFocusPrompt = currentForm.topicPrompt,
+                                difficulty = currentForm.quizDifficulty,
+                                questionCount = currentForm.quizQuestionCount
+                            )
+                        } else {
+                            aiRepository.generateQuiz(
+                                topic = currentForm.topicPrompt,
+                                difficulty = currentForm.quizDifficulty,
+                                questionCount = currentForm.quizQuestionCount
+                            )
+                        }
                         EphemeralDraft.Quiz(quiz)
                     }
                 }
@@ -334,7 +648,11 @@ class ManagerViewModel(
     fun rejectAndClearDraft() {
         _workflowStage.value = WorkflowStage.Compose
         _generationError.value = null
-        _formState.update { it.copy(topicPrompt = "") }
+        _posterError.value = null
+        _sourceImageError.value = null
+        _composerPoster.value = null
+        _quizSourceImage.value = null
+        _formState.update { it.copy(topicPrompt = "", posterPrompt = "") }
         Log.i(TAG, "Temporary draft rejected and cleared from memory.")
     }
 
@@ -368,22 +686,44 @@ class ManagerViewModel(
                         currentStepIndex = 1,
                         totalSteps = 1
                     )
-                    telegramRepository.publishNotice(chatId, draftToPublish.draft)
-                        .onSuccess { msgId ->
-                            clearAfterSuccessfulPublish(
-                                PublishReceipt(
-                                    contentType = ContentType.NOTICE,
-                                    postedCount = 1,
-                                    firstMessageId = msgId
+                    val poster = draftToPublish.draft.poster
+                    if (poster != null) {
+                        telegramRepository.publishNoticePhoto(chatId, draftToPublish.draft, poster)
+                            .onSuccess { res ->
+                                clearAfterSuccessfulPublish(
+                                    PublishReceipt(
+                                        contentType = ContentType.NOTICE,
+                                        postedCount = 1,
+                                        firstMessageId = res.messageId,
+                                        sentAsPhoto = true
+                                    )
                                 )
-                            )
-                        }
-                        .onFailure { err ->
-                            _workflowStage.value = WorkflowStage.PublishFailed(
-                                draft = draftToPublish,
-                                errorMessage = err.localizedMessage ?: "Telegram publishing failed."
-                            )
-                        }
+                            }
+                            .onFailure { err ->
+                                _workflowStage.value = WorkflowStage.PublishFailed(
+                                    draft = draftToPublish,
+                                    errorMessage = err.localizedMessage ?: "Telegram photo publishing failed."
+                                )
+                            }
+                    } else {
+                        telegramRepository.publishNotice(chatId, draftToPublish.draft)
+                            .onSuccess { msgId ->
+                                clearAfterSuccessfulPublish(
+                                    PublishReceipt(
+                                        contentType = ContentType.NOTICE,
+                                        postedCount = 1,
+                                        firstMessageId = msgId,
+                                        sentAsPhoto = false
+                                    )
+                                )
+                            }
+                            .onFailure { err ->
+                                _workflowStage.value = WorkflowStage.PublishFailed(
+                                    draft = draftToPublish,
+                                    errorMessage = err.localizedMessage ?: "Telegram publishing failed."
+                                )
+                            }
+                    }
                 }
 
                 is EphemeralDraft.Quiz -> {
@@ -407,10 +747,23 @@ class ManagerViewModel(
 
                         val result = telegramRepository.publishMcqPoll(chatId, items[index])
                         if (result.isSuccess) {
-                            val msgId = result.getOrThrow()
+                            val published = result.getOrThrow()
                             if (firstMessageId == null) {
-                                firstMessageId = msgId
+                                firstMessageId = published.messageId
                             }
+                            pollResultsStore.savePublishedPoll(
+                                PublishedPollRecord(
+                                    pollId = published.pollId,
+                                    messageId = published.messageId,
+                                    topicName = draftToPublish.draft.topicTitle.trim()
+                                        .ifBlank { "General Quiz" },
+                                    questionText = items[index].question.trim(),
+                                    options = items[index].options.map { it.trim() },
+                                    correctOptionId = items[index].correctOptionIndex,
+                                    targetChatId = chatId,
+                                    publishedAtEpochMs = System.currentTimeMillis()
+                                )
+                            )
                             alreadyPublished.add(index)
                             sentInThisAttempt++
                         } else {
@@ -437,7 +790,11 @@ class ManagerViewModel(
     }
 
     private fun clearAfterSuccessfulPublish(receipt: PublishReceipt) {
-        _formState.update { it.copy(topicPrompt = "") }
+        _formState.update { it.copy(topicPrompt = "", posterPrompt = "") }
+        _composerPoster.value = null
+        _quizSourceImage.value = null
+        _posterError.value = null
+        _sourceImageError.value = null
         _generationError.value = null
         _workflowStage.value = WorkflowStage.PublishedAndCleared(receipt)
         Log.i(TAG, "Published permanently to Telegram; temporary draft cleared from RAM.")

@@ -777,12 +777,12 @@ fun PolicyModalSheet(
 
             PolicySection(
                 icon = Icons.Rounded.Memory,
-                title = "Strict Data Storage Policy",
+                title = "Data Storage Policy",
                 bullets = listOf(
-                    "Generated notices and MCQs exist only in temporary RAM during preview and admin approval.",
-                    "Zero database storage (no Room, no Firestore, no history, no disk cache).",
+                    "Unpublished AI notices and MCQ drafts exist only in temporary RAM during preview and admin approval.",
                     "Drafts are wiped immediately after verified Telegram publishing or admin rejection.",
-                    "Closing or restarting the app never recovers temporary drafts."
+                    "Published quiz poll metadata and synced student answers are stored locally on-device for Check Details (no Firebase required).",
+                    "You can delete local quiz tracking records anytime without affecting Telegram messages."
                 )
             )
 

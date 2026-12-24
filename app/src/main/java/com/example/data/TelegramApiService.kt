@@ -2,10 +2,14 @@ package com.example.data
 
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
+import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.GET
+import retrofit2.http.Multipart
 import retrofit2.http.POST
+import retrofit2.http.Part
 import retrofit2.http.Url
 
 @JsonClass(generateAdapter = true)
@@ -60,17 +64,39 @@ data class TelegramMinimalMessage(
 )
 
 @JsonClass(generateAdapter = true)
+data class TelegramPollUser(
+    @Json(name = "id") val id: Long,
+    @Json(name = "first_name") val firstName: String? = null,
+    @Json(name = "last_name") val lastName: String? = null,
+    @Json(name = "username") val username: String? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TelegramPollAnswer(
+    @Json(name = "poll_id") val pollId: String,
+    @Json(name = "user") val user: TelegramPollUser? = null,
+    @Json(name = "option_ids") val optionIds: List<Int> = emptyList()
+)
+
+@JsonClass(generateAdapter = true)
+data class TelegramPollInfo(
+    @Json(name = "id") val id: String
+)
+
+@JsonClass(generateAdapter = true)
 data class TelegramUpdate(
     @Json(name = "update_id") val updateId: Long,
     @Json(name = "message") val message: TelegramMinimalMessage? = null,
     @Json(name = "edited_message") val editedMessage: TelegramMinimalMessage? = null,
     @Json(name = "channel_post") val channelPost: TelegramMinimalMessage? = null,
     @Json(name = "my_chat_member") val myChatMember: TelegramChatMemberUpdated? = null,
-    @Json(name = "chat_member") val chatMember: TelegramChatMemberUpdated? = null
+    @Json(name = "chat_member") val chatMember: TelegramChatMemberUpdated? = null,
+    @Json(name = "poll_answer") val pollAnswer: TelegramPollAnswer? = null
 )
 
 @JsonClass(generateAdapter = true)
 data class GetUpdatesRequest(
+    @Json(name = "offset") val offset: Long? = null,
     @Json(name = "limit") val limit: Int = 100,
     @Json(name = "timeout") val timeout: Int = 0,
     @Json(name = "allowed_updates") val allowedUpdates: List<String> = listOf(
@@ -95,7 +121,8 @@ data class GetChatMemberRequest(
 
 @JsonClass(generateAdapter = true)
 data class TelegramMessageResult(
-    @Json(name = "message_id") val messageId: Long
+    @Json(name = "message_id") val messageId: Long,
+    @Json(name = "poll") val poll: TelegramPollInfo? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -108,6 +135,7 @@ data class SendMessageRequest(
 /**
  * Permanent Telegram Quiz Poll payload.
  * Intentionally omits open_period and close_date so published polls never auto-expire or self-delete.
+ * Defaults is_anonymous to false so Telegram delivers poll_answer updates with student identity for Check Details.
  */
 @JsonClass(generateAdapter = true)
 data class SendQuizPollRequest(
@@ -117,7 +145,7 @@ data class SendQuizPollRequest(
     @Json(name = "type") val type: String = "quiz",
     @Json(name = "correct_option_id") val correctOptionId: Int,
     @Json(name = "explanation") val explanation: String? = null,
-    @Json(name = "is_anonymous") val isAnonymous: Boolean = true
+    @Json(name = "is_anonymous") val isAnonymous: Boolean = false
 )
 
 @JsonClass(generateAdapter = true)
@@ -165,5 +193,14 @@ interface TelegramApiService {
     suspend fun sendPoll(
         @Url url: String,
         @Body request: SendQuizPollRequest
+    ): Response<TelegramResponse<TelegramMessageResult>>
+
+    @Multipart
+    @POST
+    suspend fun sendPhoto(
+        @Url url: String,
+        @Part("chat_id") chatId: RequestBody,
+        @Part photo: MultipartBody.Part,
+        @Part("caption") caption: RequestBody? = null
     ): Response<TelegramResponse<TelegramMessageResult>>
 }

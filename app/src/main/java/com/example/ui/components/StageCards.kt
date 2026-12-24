@@ -1,6 +1,8 @@
 package com.example.ui.components
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +11,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -25,11 +28,14 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Poll
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -56,8 +62,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -65,11 +75,13 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.ContentType
 import com.example.model.EphemeralDraft
+import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
 import com.example.model.PublishReceipt
 import com.example.model.QuizDifficulty
+import com.example.model.QuizSourceImage
 import com.example.viewmodel.ComposerFormState
 import kotlin.math.roundToInt
 
@@ -78,12 +90,23 @@ import kotlin.math.roundToInt
 fun ComposeStageCard(
     form: ComposerFormState,
     errorMessage: String?,
+    composerPoster: GeneratedPoster?,
+    isGeneratingPoster: Boolean,
+    posterError: String?,
+    quizSourceImage: QuizSourceImage?,
+    isLoadingSourceImage: Boolean,
+    sourceImageError: String?,
     onSelectContentType: (ContentType) -> Unit,
     onTopicChange: (String) -> Unit,
     onAudienceChange: (String) -> Unit,
     onSelectCategory: (NoticeCategory) -> Unit,
     onSelectDifficulty: (QuizDifficulty) -> Unit,
     onQuestionCountChange: (Int) -> Unit,
+    onPosterPromptChange: (String) -> Unit,
+    onGeneratePosterClick: () -> Unit,
+    onRemovePosterClick: () -> Unit,
+    onPickQuizImageClick: () -> Unit,
+    onRemoveQuizImageClick: () -> Unit,
     onGenerateClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -179,19 +202,19 @@ fun ComposeStageCard(
                 onValueChange = onTopicChange,
                 label = {
                     Text(
-                        if (form.contentType == ContentType.NOTICE) {
-                            "Notice Topic & Key Details"
-                        } else {
-                            "MCQ Subject & Focus Areas"
+                        when {
+                            form.contentType == ContentType.NOTICE -> "Notice Topic & Key Details"
+                            quizSourceImage != null -> "Extra Focus Instructions (Optional)"
+                            else -> "MCQ Subject & Focus Areas"
                         }
                     )
                 },
                 placeholder = {
                     Text(
-                        if (form.contentType == ContentType.NOTICE) {
-                            "e.g., Tomorrow's Physics lecture moved to Auditorium B at 10:30 AM"
-                        } else {
-                            "e.g., Python decorators, generators, and time complexity"
+                        when {
+                            form.contentType == ContentType.NOTICE -> "e.g., Tomorrow's Physics lecture moved to Auditorium B at 10:30 AM"
+                            quizSourceImage != null -> "e.g., Focus on formulas or definitions highlighted in the photo"
+                            else -> "e.g., Python decorators, generators, and time complexity"
                         }
                     )
                 },
@@ -233,6 +256,16 @@ fun ComposeStageCard(
                         }
                     }
                 }
+
+                PosterGeneratorPanel(
+                    posterPrompt = form.posterPrompt,
+                    poster = composerPoster,
+                    isGenerating = isGeneratingPoster,
+                    errorMessage = posterError,
+                    onPromptChange = onPosterPromptChange,
+                    onGenerateClick = onGeneratePosterClick,
+                    onRemovePoster = onRemovePosterClick
+                )
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
@@ -279,6 +312,14 @@ fun ComposeStageCard(
                         modifier = Modifier.testTag("quiz_count_slider")
                     )
                 }
+
+                ImageToMcqUploadPanel(
+                    sourceImage = quizSourceImage,
+                    isLoading = isLoadingSourceImage,
+                    errorMessage = sourceImageError,
+                    onPickImageClick = onPickQuizImageClick,
+                    onRemoveImageClick = onRemoveQuizImageClick
+                )
             }
 
             if (!errorMessage.isNullOrBlank()) {
@@ -321,10 +362,10 @@ fun ComposeStageCard(
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = if (form.contentType == ContentType.NOTICE) {
-                        "Generate Temporary Notice"
-                    } else {
-                        "Generate ${form.quizQuestionCount} Temporary MCQ(s)"
+                    text = when {
+                        form.contentType == ContentType.NOTICE -> "Generate Temporary Notice"
+                        quizSourceImage != null -> "Extract & Generate ${form.quizQuestionCount} MCQ(s)"
+                        else -> "Generate ${form.quizQuestionCount} Temporary MCQ(s)"
                     }
                 )
             }
@@ -368,6 +409,12 @@ fun GeneratingStageCard(
 @Composable
 fun TemporaryPreviewCard(
     draft: EphemeralDraft,
+    posterPrompt: String,
+    isGeneratingPoster: Boolean,
+    posterError: String?,
+    onPosterPromptChange: (String) -> Unit,
+    onGeneratePoster: () -> Unit,
+    onRemovePoster: () -> Unit,
     onUpdateNotice: ((NoticeDraft) -> NoticeDraft) -> Unit,
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
     onRemoveMcq: (Int) -> Unit,
@@ -415,12 +462,19 @@ fun TemporaryPreviewCard(
             is EphemeralDraft.Notice -> {
                 NoticePreviewEditor(
                     notice = draft.draft,
+                    posterPrompt = posterPrompt,
+                    isGeneratingPoster = isGeneratingPoster,
+                    posterError = posterError,
+                    onPosterPromptChange = onPosterPromptChange,
+                    onGeneratePoster = onGeneratePoster,
+                    onRemovePoster = onRemovePoster,
                     onUpdateNotice = onUpdateNotice
                 )
             }
             is EphemeralDraft.Quiz -> {
                 QuizPreviewEditor(
                     topicTitle = draft.draft.topicTitle,
+                    extractedConcepts = draft.draft.extractedConcepts,
                     items = draft.draft.items,
                     publishedIndices = draft.publishedItemIndices,
                     onUpdateMcq = onUpdateMcq,
@@ -486,6 +540,12 @@ fun TemporaryPreviewCard(
 @Composable
 private fun NoticePreviewEditor(
     notice: NoticeDraft,
+    posterPrompt: String,
+    isGeneratingPoster: Boolean,
+    posterError: String?,
+    onPosterPromptChange: (String) -> Unit,
+    onGeneratePoster: () -> Unit,
+    onRemovePoster: () -> Unit,
     onUpdateNotice: ((NoticeDraft) -> NoticeDraft) -> Unit
 ) {
     val telegramText = notice.toTelegramMessageText()
@@ -560,11 +620,35 @@ private fun NoticePreviewEditor(
 
             HorizontalDivider()
 
+            PosterGeneratorPanel(
+                posterPrompt = posterPrompt,
+                poster = notice.poster,
+                isGenerating = isGeneratingPoster,
+                errorMessage = posterError,
+                onPromptChange = onPosterPromptChange,
+                onGenerateClick = onGeneratePoster,
+                onRemovePoster = onRemovePoster
+            )
+
+            HorizontalDivider()
+
             Text(
-                text = "Telegram Message Preview",
+                text = if (notice.poster != null) {
+                    "Telegram Photo + Caption Preview"
+                } else {
+                    "Telegram Message Preview"
+                },
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary
             )
+
+            if (notice.poster != null && telegramText.length > NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT) {
+                Text(
+                    text = "Caption exceeds 1,024 chars — photo will post with a header caption followed immediately by the full notice text.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
 
             Surface(
                 shape = RoundedCornerShape(
@@ -588,8 +672,366 @@ private fun NoticePreviewEditor(
 }
 
 @Composable
+fun PosterGeneratorPanel(
+    posterPrompt: String,
+    poster: GeneratedPoster?,
+    isGenerating: Boolean,
+    errorMessage: String?,
+    onPromptChange: (String) -> Unit,
+    onGenerateClick: () -> Unit,
+    onRemovePoster: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Image,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.secondary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "AI Poster Generator (Optional)",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = "Creates a visual poster in RAM and sends it via Telegram sendPhoto.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = posterPrompt,
+                onValueChange = onPromptChange,
+                enabled = !isGenerating,
+                label = { Text("AI Poster Prompt") },
+                placeholder = { Text("e.g., Modern blue & gold exam hall ticket reminder poster with clean icons") },
+                minLines = 2,
+                maxLines = 4,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("ai_poster_prompt_input")
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onGenerateClick,
+                    enabled = !isGenerating && posterPrompt.isNotBlank(),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("generate_poster_button")
+                ) {
+                    if (isGenerating) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Generating Poster…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (poster == null) "Generate AI Poster" else "Regenerate Poster")
+                    }
+                }
+
+                if (poster != null && !isGenerating) {
+                    TextButton(
+                        onClick = onRemovePoster,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("remove_poster_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Remove generated poster",
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Remove")
+                    }
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+
+            if (poster != null) {
+                PosterImagePreview(poster = poster)
+            }
+        }
+    }
+}
+
+@Composable
+fun PosterImagePreview(
+    poster: GeneratedPoster,
+    modifier: Modifier = Modifier
+) {
+    val bitmap = remember(poster) {
+        try {
+            BitmapFactory.decodeByteArray(poster.imageBytes, 0, poster.imageBytes.size)
+                ?.asImageBitmap()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    if (bitmap != null) {
+        Column(
+            modifier = modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Image(
+                bitmap = bitmap,
+                contentDescription = "Generated AI notice poster preview",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(3f / 4f)
+                    .clip(RoundedCornerShape(14.dp))
+                    .testTag("generated_poster_preview")
+            )
+            Text(
+                text = "Poster ready in RAM (${(poster.imageBytes.size / 1024).coerceAtLeast(1)} KB) • Sends via sendPhoto",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary
+            )
+        }
+    }
+}
+
+@Composable
+fun ImageToMcqUploadPanel(
+    sourceImage: QuizSourceImage?,
+    isLoading: Boolean,
+    errorMessage: String?,
+    onPickImageClick: () -> Unit,
+    onRemoveImageClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.UploadFile,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(19.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Image to MCQ Pipeline (Optional)",
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = "Upload JPEG/PNG notes, textbook pages, or slides. AI Vision extracts concepts and drafts Quiz Polls.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (sourceImage != null) {
+                val bitmap = remember(sourceImage) {
+                    try {
+                        BitmapFactory.decodeByteArray(
+                            sourceImage.imageBytes,
+                            0,
+                            sourceImage.imageBytes.size
+                        )?.asImageBitmap()
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (bitmap != null) {
+                            Image(
+                                bitmap = bitmap,
+                                contentDescription = "Selected quiz source image preview",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(64.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .testTag("quiz_source_image_preview")
+                            )
+                        }
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = sourceImage.displayName,
+                                style = MaterialTheme.typography.labelLarge,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "Ready in RAM • ${(sourceImage.imageBytes.size / 1024).coerceAtLeast(1)} KB (${sourceImage.mimeType.substringAfter('/').uppercase()})",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.tertiary
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onPickImageClick,
+                    enabled = !isLoading,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("upload_quiz_image_button")
+                ) {
+                    if (isLoading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Loading Image…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Image,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(if (sourceImage == null) "Upload Image (JPEG/PNG)" else "Change Image")
+                    }
+                }
+
+                if (sourceImage != null && !isLoading) {
+                    TextButton(
+                        onClick = onRemoveImageClick,
+                        colors = ButtonDefaults.textButtonColors(
+                            contentColor = MaterialTheme.colorScheme.error
+                        ),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("remove_quiz_image_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Remove selected image",
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Remove")
+                    }
+                }
+            }
+
+            if (!errorMessage.isNullOrBlank()) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.errorContainer
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = errorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun QuizPreviewEditor(
     topicTitle: String,
+    extractedConcepts: String = "",
     items: List<McqItem>,
     publishedIndices: Set<Int>,
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
@@ -626,6 +1068,43 @@ private fun QuizPreviewEditor(
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+            }
+        }
+
+        if (extractedConcepts.isNotBlank()) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "AI Vision Extracted Concepts",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
+                    Text(
+                        text = extractedConcepts,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                }
             }
         }
 
@@ -773,7 +1252,11 @@ fun AdminApprovalCard(
     modifier: Modifier = Modifier
 ) {
     val summaryLabel = when (draft) {
-        is EphemeralDraft.Notice -> "1 Permanent Telegram Notice Message"
+        is EphemeralDraft.Notice -> if (draft.draft.poster != null) {
+            "1 Telegram Photo + Caption"
+        } else {
+            "1 Permanent Telegram Notice Message"
+        }
         is EphemeralDraft.Quiz -> "${draft.draft.items.size} Permanent Telegram Quiz Poll(s)"
     }
 
@@ -837,6 +1320,42 @@ fun AdminApprovalCard(
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
+                    if (draft is EphemeralDraft.Notice && draft.draft.poster != null) {
+                        HorizontalDivider()
+                        PosterImagePreview(
+                            poster = draft.draft.poster,
+                            modifier = Modifier
+                                .fillMaxWidth(0.55f)
+                                .align(Alignment.CenterHorizontally)
+                        )
+                    }
+                }
+            }
+
+            if (draft is EphemeralDraft.Quiz) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.tertiaryContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Visibility,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                        Text(
+                            text = "Anonymous Mode: OFF (Student names will be tracked)",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
                 }
             }
 
@@ -857,7 +1376,11 @@ fun AdminApprovalCard(
                         tint = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Once published, Telegram messages and quiz polls remain permanently in your group. This app will immediately clear the temporary draft from memory upon verified success.",
+                        text = if (draft is EphemeralDraft.Quiz) {
+                            "Published quiz polls stay permanently in Telegram with student tracking enabled. Their poll IDs and answer key are saved locally on this device for Check Details, while the draft clears from RAM."
+                        } else {
+                            "Once published, Telegram messages and quiz polls remain permanently in your group. This app will immediately clear the temporary draft from memory upon verified success."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -1098,6 +1621,7 @@ fun PublishFailedCard(
 fun PublishedClearedCard(
     receipt: PublishReceipt,
     onStartFresh: () -> Unit,
+    onOpenCheckDetails: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     ElevatedCard(
@@ -1151,10 +1675,35 @@ fun PublishedClearedCard(
                     modifier = Modifier.padding(14.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    ReceiptRow("Broadcast Type", receipt.contentType.label)
+                    ReceiptRow(
+                        "Broadcast Type",
+                        if (receipt.sentAsPhoto) "Notice Poster (sendPhoto)" else receipt.contentType.label
+                    )
                     ReceiptRow("Items Posted", "${receipt.postedCount}")
                     ReceiptRow("Telegram Message ID", "#${receipt.firstMessageId}")
                     ReceiptRow("App Memory State", "Cleared (0 drafts retained)")
+                }
+            }
+
+            if (receipt.contentType == ContentType.MCQ_QUIZ && onOpenCheckDetails != null) {
+                Button(
+                    onClick = onOpenCheckDetails,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.secondary,
+                        contentColor = MaterialTheme.colorScheme.onSecondary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("open_check_details_from_receipt")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Poll,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Open Check Details")
                 }
             }
 

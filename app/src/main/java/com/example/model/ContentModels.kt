@@ -19,12 +19,70 @@ enum class QuizDifficulty(val label: String) {
     CHALLENGING("Challenging")
 }
 
+/**
+ * Ephemeral AI-generated poster held strictly in RAM for Notice broadcasts.
+ * Never written to disk, database, or cache.
+ */
+data class GeneratedPoster(
+    val imageBytes: ByteArray,
+    val mimeType: String = "image/jpeg",
+    val prompt: String = ""
+) {
+    val fileExtension: String
+        get() = when {
+            mimeType.contains("png", ignoreCase = true) -> "png"
+            mimeType.contains("webp", ignoreCase = true) -> "webp"
+            else -> "jpg"
+        }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is GeneratedPoster) return false
+        return imageBytes.contentEquals(other.imageBytes) &&
+            mimeType == other.mimeType &&
+            prompt == other.prompt
+    }
+
+    override fun hashCode(): Int {
+        var result = imageBytes.contentHashCode()
+        result = 31 * result + mimeType.hashCode()
+        result = 31 * result + prompt.hashCode()
+        return result
+    }
+}
+
+/**
+ * Ephemeral source photo/screenshot selected via zero-permission Android Photo Picker
+ * for the Image-to-MCQ AI Vision pipeline. Held strictly in RAM and never written to disk.
+ */
+data class QuizSourceImage(
+    val imageBytes: ByteArray,
+    val mimeType: String = "image/jpeg",
+    val displayName: String = "Selected image"
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is QuizSourceImage) return false
+        return imageBytes.contentEquals(other.imageBytes) &&
+            mimeType == other.mimeType &&
+            displayName == other.displayName
+    }
+
+    override fun hashCode(): Int {
+        var result = imageBytes.contentHashCode()
+        result = 31 * result + mimeType.hashCode()
+        result = 31 * result + displayName.hashCode()
+        return result
+    }
+}
+
 data class NoticeDraft(
     val title: String,
     val category: String,
     val audience: String,
     val body: String,
-    val actionNote: String
+    val actionNote: String,
+    val poster: GeneratedPoster? = null
 ) {
     fun toTelegramMessageText(): String = buildString {
         append("📢 ")
@@ -42,6 +100,38 @@ data class NoticeDraft(
             append("\n\n📌 ")
             append(actionNote.trim())
         }
+    }
+
+    /**
+     * Telegram sendPhoto allows up to 1,024 characters in the caption.
+     * When the full notice fits, return it verbatim; otherwise return a clean header caption
+     * and signal the caller to follow up with the full notice text via sendMessage.
+     */
+    fun toTelegramPhotoCaption(): Pair<String, Boolean> {
+        val full = toTelegramMessageText()
+        if (full.length <= TELEGRAM_PHOTO_CAPTION_LIMIT) {
+            return full to false
+        }
+        val compact = buildString {
+            append("📢 ")
+            append(title.trim())
+            append("\n🏷 ")
+            append(category.trim())
+            if (audience.isNotBlank()) {
+                append(" • 👥 ")
+                append(audience.trim())
+            }
+            if (actionNote.isNotBlank()) {
+                append("\n📌 ")
+                append(actionNote.trim())
+            }
+            append("\n\n⬇️ Full notice details below")
+        }.take(TELEGRAM_PHOTO_CAPTION_LIMIT)
+        return compact to true
+    }
+
+    companion object {
+        const val TELEGRAM_PHOTO_CAPTION_LIMIT = 1024
     }
 }
 
@@ -61,7 +151,8 @@ data class McqItem(
 
 data class QuizDraft(
     val topicTitle: String,
-    val items: List<McqItem>
+    val items: List<McqItem>,
+    val extractedConcepts: String = ""
 )
 
 sealed interface EphemeralDraft {
@@ -75,7 +166,8 @@ sealed interface EphemeralDraft {
 data class PublishReceipt(
     val contentType: ContentType,
     val postedCount: Int,
-    val firstMessageId: Long
+    val firstMessageId: Long,
+    val sentAsPhoto: Boolean = false
 )
 
 sealed interface WorkflowStage {
