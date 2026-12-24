@@ -1,19 +1,26 @@
 package com.example.data
 
+import android.content.Context
+import android.net.Uri
 import android.util.Log
+import com.example.model.GalleryMediaKind
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeDraft
+import com.example.model.SelectedGalleryMedia
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
@@ -56,6 +63,11 @@ data class PublishedNoticeResult(
     val followUpSent: Boolean = false
 )
 
+data class PublishedMediaResult(
+    val messageId: Long,
+    val kind: GalleryMediaKind
+)
+
 class TelegramRepository {
 
     private val moshi: Moshi = Moshi.Builder()
@@ -72,9 +84,9 @@ class TelegramRepository {
      */
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cache(null)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(25, TimeUnit.SECONDS)
+        .connectTimeout(25, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
         .build()
 
     private val api: TelegramApiService = Retrofit.Builder()
@@ -417,6 +429,145 @@ class TelegramRepository {
                         .ifBlank { "Network error while publishing notice poster to Telegram." }
                 )
             )
+        }
+    }
+
+    /**
+     * Streams a validated Gallery Photo (sendPhoto) or Video (sendVideo) directly from
+     * ContentResolver to Telegram Bot API with real byte-level upload progress.
+     */
+    suspend fun publishGalleryMedia(
+        context: Context,
+        targetChatId: String,
+        media: SelectedGalleryMedia,
+        caption: String,
+        onProgress: (Float) -> Unit
+    ): Result<PublishedMediaResult> = withContext(Dispatchers.IO) {
+        val tokenError = TelegramConfig.botTokenValidationError()
+        if (tokenError != null) {
+            return@withContext Result.failure(IllegalStateException(tokenError))
+        }
+        val cleanChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        val cleanCaption = caption.trim()
+        if (cleanCaption.length > NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT) {
+            return@withContext Result.failure(
+                IllegalArgumentException(
+                    "Caption exceeds Telegram's ${NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT}-character limit (${cleanCaption.length} chars)."
+                )
+            )
+        }
+        if (media.sizeBytes > media.kind.maxBytes) {
+            return@withContext Result.failure(
+                IllegalArgumentException(
+                    "${media.kind.label} exceeds Telegram's ${media.kind.maxLabel} standard limit (${media.formattedSize})."
+                )
+            )
+        }
+
+        val uri = Uri.parse(media.uriString)
+        val textPlainMedia = "text/plain; charset=utf-8".toMediaType()
+        val mediaContentType = try {
+            media.mimeType.toMediaType()
+        } catch (_: Exception) {
+            if (media.kind == GalleryMediaKind.VIDEO) "video/mp4".toMediaType() else "image/jpeg".toMediaType()
+        }
+
+        val streamingBody = StreamingUriRequestBody(
+            context = context,
+            uri = uri,
+            contentType = mediaContentType,
+            totalBytes = media.sizeBytes,
+            onProgress = onProgress
+        )
+        val fieldName = if (media.kind == GalleryMediaKind.VIDEO) "video" else "photo"
+        val safeFileName = media.displayName
+            .replace(Regex("""[^\w.\-]"""), "_")
+            .ifBlank { "media.${media.fileExtension}" }
+        val filePart = MultipartBody.Part.createFormData(fieldName, safeFileName, streamingBody)
+        val chatIdPart = cleanChatId.toRequestBody(textPlainMedia)
+        val captionPart = cleanCaption.takeIf { it.isNotBlank() }?.toRequestBody(textPlainMedia)
+
+        try {
+            val response = if (media.kind == GalleryMediaKind.VIDEO) {
+                api.sendVideo(
+                    url = TelegramConfig.buildEndpointUrl("sendVideo"),
+                    chatId = chatIdPart,
+                    video = filePart,
+                    caption = captionPart,
+                    supportsStreaming = "true".toRequestBody(textPlainMedia)
+                )
+            } else {
+                api.sendPhoto(
+                    url = TelegramConfig.buildEndpointUrl("sendPhoto"),
+                    chatId = chatIdPart,
+                    photo = filePart,
+                    caption = captionPart
+                )
+            }
+            val opLabel = if (media.kind == GalleryMediaKind.VIDEO) "Video publish" else "Photo publish"
+            val result = parseTelegramResponse(
+                response = response,
+                operation = opLabel,
+                resolveBotUsernameOnAccessError = true
+            ).getOrElse {
+                return@withContext Result.failure(it)
+            }
+            onProgress(1f)
+            Log.i(TAG, "Gallery ${media.kind.label} published permanently to Telegram (HTTP ${response.code()}).")
+            Result.success(
+                PublishedMediaResult(
+                    messageId = result.messageId,
+                    kind = media.kind
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.e(TAG, "Gallery ${media.kind.label} publish failed: ${e.javaClass.simpleName}")
+            Result.failure(
+                IllegalStateException(
+                    TelegramConfig.redactSensitive(e.localizedMessage)
+                        .ifBlank { "Network error while uploading ${media.kind.label.lowercase()} to Telegram." }
+                )
+            )
+        }
+    }
+
+    private class StreamingUriRequestBody(
+        private val context: Context,
+        private val uri: Uri,
+        private val contentType: MediaType,
+        private val totalBytes: Long,
+        private val onProgress: (Float) -> Unit
+    ) : RequestBody() {
+        override fun contentType(): MediaType = contentType
+        override fun contentLength(): Long = if (totalBytes > 0L) totalBytes else -1L
+
+        override fun writeTo(sink: BufferedSink) {
+            val inputStream = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("Cannot open selected gallery file for upload.")
+            inputStream.use { stream ->
+                val buffer = ByteArray(16 * 1024)
+                var uploaded = 0L
+                var lastReported = -1
+                while (true) {
+                    val read = stream.read(buffer)
+                    if (read == -1) break
+                    sink.write(buffer, 0, read)
+                    uploaded += read
+                    if (totalBytes > 0L) {
+                        val percent = ((uploaded.toFloat() / totalBytes.toFloat()) * 100f)
+                            .toInt()
+                            .coerceIn(0, 99)
+                        if (percent != lastReported) {
+                            lastReported = percent
+                            onProgress(percent / 100f)
+                        }
+                    }
+                }
+            }
         }
     }
 

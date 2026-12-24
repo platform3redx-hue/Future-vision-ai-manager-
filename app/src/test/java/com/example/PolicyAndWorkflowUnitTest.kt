@@ -352,4 +352,78 @@ class PolicyAndWorkflowUnitTest {
         assertEquals("Cell Biology", draft.topicTitle)
         assertTrue(draft.extractedConcepts.contains("Cell theory"))
     }
+
+    @Test
+    fun telegramApiService_exposesSendVideoAndStillBlocksDelete() {
+        val methodNames = TelegramApiService::class.java.declaredMethods.map { it.name.lowercase() }
+        assertTrue(methodNames.contains("sendvideo"))
+        assertTrue(methodNames.contains("sendphoto"))
+        assertFalse(methodNames.any { "delete" in it || "edit" in it || "stoppoll" in it })
+    }
+
+    @Test
+    fun aiContentRepository_parsesQuotaErrorAndRetryDelayWithoutLeakingJson() {
+        assertEquals(43, com.example.data.AiContentRepository.parseRetryAfterSeconds("Please retry in 42.5s."))
+        assertEquals(75, com.example.data.AiContentRepository.parseRetryAfterSeconds("Please retry in 1m 14.2s."))
+        assertNull(com.example.data.AiContentRepository.parseRetryAfterSeconds("No retry hint here"))
+
+        val rawQuotaJson = """
+            {
+              "error": {
+                "code": 429,
+                "status": "RESOURCE_EXHAUSTED",
+                "message": "You exceeded your current quota, limit: 0 for free_tier_requests. Please retry in 18.4s.",
+                "details": [
+                  { "retryDelay": "20s" }
+                ]
+              }
+            }
+        """.trimIndent()
+        val info = com.example.data.AiContentRepository.parsePosterErrorInfo(
+            modelId = "gemini-3.1-flash-image",
+            httpStatus = 429,
+            rawBody = rawQuotaJson,
+            suggestedFallback = com.example.model.PosterImageModel.GEMINI_2_5_FLASH_IMAGE,
+            nowEpochMs = 1_000L
+        )
+        assertTrue(info.isQuotaOrRateLimit)
+        assertEquals("gemini-3.1-flash-image", info.modelName)
+        assertTrue(info.reason.contains("Free Tier image quota exhausted", ignoreCase = true))
+        assertFalse(info.reason.contains("{"))
+        assertEquals(19, info.retryAfterSeconds)
+        assertEquals(20_000L, info.retryUntilEpochMs)
+        assertEquals(com.example.model.PosterImageModel.GEMINI_2_5_FLASH_IMAGE, info.suggestedFallbackModel)
+
+        val notFound = com.example.data.AiContentRepository.parsePosterErrorInfo(
+            modelId = "gemini-3-pro-image",
+            httpStatus = 404,
+            rawBody = """{"error":{"code":404,"status":"NOT_FOUND","message":"models/foo not found"}}""",
+            suggestedFallback = com.example.model.PosterImageModel.GEMINI_3_1_FLASH_IMAGE
+        )
+        assertFalse(notFound.isQuotaOrRateLimit)
+        assertTrue(notFound.reason.contains("unavailable", ignoreCase = true))
+    }
+
+    @Test
+    fun galleryMediaLimitsAndFormatting_andPosterFallbacksWork() {
+        assertEquals(10L * 1024L * 1024L, com.example.model.GalleryMediaKind.PHOTO.maxBytes)
+        assertEquals(50L * 1024L * 1024L, com.example.model.GalleryMediaKind.VIDEO.maxBytes)
+        assertEquals("Unknown size", com.example.model.SelectedGalleryMedia.formatFileSize(0L))
+        assertEquals("512 KB", com.example.model.SelectedGalleryMedia.formatFileSize(512L * 1024L))
+        assertEquals("2.5 MB", com.example.model.SelectedGalleryMedia.formatFileSize((2.5 * 1024 * 1024).toLong()))
+
+        val fallbacks = com.example.model.PosterImageModel.GEMINI_3_1_FLASH_IMAGE.fallbackCandidates()
+        assertFalse(fallbacks.contains(com.example.model.PosterImageModel.GEMINI_3_1_FLASH_IMAGE))
+        assertTrue(fallbacks.contains(com.example.model.PosterImageModel.GEMINI_2_5_FLASH_IMAGE))
+        assertTrue(fallbacks.contains(com.example.model.PosterImageModel.GEMINI_3_PRO_IMAGE))
+    }
+
+    @Test
+    fun aiContentRepository_supportsUpTo20QuizQuestionsPerBatch() {
+        assertEquals(20, com.example.data.AiContentRepository.MAX_QUIZ_QUESTIONS)
+        assertEquals(1, com.example.data.AiContentRepository.clampQuizCount(0))
+        assertEquals(10, com.example.data.AiContentRepository.clampQuizCount(10))
+        assertEquals(20, com.example.data.AiContentRepository.clampQuizCount(20))
+        assertEquals(20, com.example.data.AiContentRepository.clampQuizCount(25))
+    }
 }

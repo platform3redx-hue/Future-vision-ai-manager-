@@ -25,11 +25,14 @@ import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Quiz
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PermMedia
 import androidx.compose.material.icons.rounded.Poll
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
@@ -43,13 +46,18 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenuBox
+import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.MenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedCard
 import androidx.compose.material3.OutlinedTextField
@@ -62,7 +70,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -75,13 +86,17 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.ContentType
 import com.example.model.EphemeralDraft
+import com.example.model.GalleryMediaKind
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
+import com.example.model.PosterErrorInfo
+import com.example.model.PosterImageModel
 import com.example.model.PublishReceipt
 import com.example.model.QuizDifficulty
 import com.example.model.QuizSourceImage
+import com.example.model.SelectedGalleryMedia
 import com.example.viewmodel.ComposerFormState
 import kotlin.math.roundToInt
 
@@ -92,21 +107,34 @@ fun ComposeStageCard(
     errorMessage: String?,
     composerPoster: GeneratedPoster?,
     isGeneratingPoster: Boolean,
-    posterError: String?,
+    isEnhancingPoster: Boolean,
+    posterErrorInfo: PosterErrorInfo?,
     quizSourceImage: QuizSourceImage?,
     isLoadingSourceImage: Boolean,
     sourceImageError: String?,
+    selectedGalleryMedia: SelectedGalleryMedia?,
+    isLoadingGalleryMedia: Boolean,
+    galleryMediaError: String?,
     onSelectContentType: (ContentType) -> Unit,
     onTopicChange: (String) -> Unit,
     onAudienceChange: (String) -> Unit,
     onSelectCategory: (NoticeCategory) -> Unit,
     onSelectDifficulty: (QuizDifficulty) -> Unit,
     onQuestionCountChange: (Int) -> Unit,
+    onSelectPosterModel: (PosterImageModel) -> Unit,
     onPosterPromptChange: (String) -> Unit,
+    onEnhancePosterPromptClick: () -> Unit,
     onGeneratePosterClick: () -> Unit,
+    onSwitchFallbackPosterModel: (PosterImageModel) -> Unit,
+    onDownloadPosterClick: (GeneratedPoster) -> Unit,
+    onApprovePosterClick: () -> Unit,
     onRemovePosterClick: () -> Unit,
     onPickQuizImageClick: () -> Unit,
     onRemoveQuizImageClick: () -> Unit,
+    onPickGalleryMediaClick: () -> Unit,
+    onRemoveGalleryMediaClick: () -> Unit,
+    onGalleryCaptionChange: (String) -> Unit,
+    onProceedGalleryToPreviewClick: () -> Unit,
     onGenerateClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -135,11 +163,19 @@ fun ComposeStageCard(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = "1. Draft with AI",
+                    text = if (form.contentType == ContentType.GALLERY_MEDIA) {
+                        "1. Share Gallery Photo or Video"
+                    } else {
+                        "1. Draft with AI"
+                    },
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Text(
-                    text = "Generated content opens in temporary memory for your approval before touching Telegram.",
+                    text = if (form.contentType == ContentType.GALLERY_MEDIA) {
+                        "Upload photos or videos directly from your gallery to Telegram with live progress."
+                    } else {
+                        "Generated content opens in temporary memory for your approval before touching Telegram."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -156,10 +192,10 @@ fun ComposeStageCard(
                         ),
                         icon = {
                             Icon(
-                                imageVector = if (type == ContentType.NOTICE) {
-                                    Icons.Outlined.Campaign
-                                } else {
-                                    Icons.Outlined.Quiz
+                                imageVector = when (type) {
+                                    ContentType.NOTICE -> Icons.Outlined.Campaign
+                                    ContentType.MCQ_QUIZ -> Icons.Outlined.Quiz
+                                    ContentType.GALLERY_MEDIA -> Icons.Rounded.PermMedia
                                 },
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp)
@@ -167,10 +203,23 @@ fun ComposeStageCard(
                         },
                         modifier = Modifier.testTag("content_type_${type.name.lowercase()}")
                     ) {
-                        Text(type.label)
+                        Text(type.label, maxLines = 1)
                     }
                 }
             }
+
+            if (form.contentType == ContentType.GALLERY_MEDIA) {
+                GalleryMediaComposeCard(
+                    media = selectedGalleryMedia,
+                    caption = form.galleryCaption,
+                    isLoadingMedia = isLoadingGalleryMedia,
+                    errorMessage = galleryMediaError,
+                    onPickMediaClick = onPickGalleryMediaClick,
+                    onRemoveMediaClick = onRemoveGalleryMediaClick,
+                    onCaptionChange = onGalleryCaptionChange,
+                    onProceedToPreviewClick = onProceedGalleryToPreviewClick
+                )
+            } else {
 
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
@@ -258,12 +307,19 @@ fun ComposeStageCard(
                 }
 
                 PosterGeneratorPanel(
+                    selectedModel = form.selectedPosterModel,
                     posterPrompt = form.posterPrompt,
                     poster = composerPoster,
                     isGenerating = isGeneratingPoster,
-                    errorMessage = posterError,
+                    isEnhancing = isEnhancingPoster,
+                    errorInfo = posterErrorInfo,
+                    onSelectModel = onSelectPosterModel,
                     onPromptChange = onPosterPromptChange,
+                    onEnhancePromptClick = onEnhancePosterPromptClick,
                     onGenerateClick = onGeneratePosterClick,
+                    onSwitchFallbackModel = onSwitchFallbackPosterModel,
+                    onDownloadPoster = onDownloadPosterClick,
+                    onApprovePoster = onApprovePosterClick,
                     onRemovePoster = onRemovePosterClick
                 )
             } else {
@@ -287,7 +343,7 @@ fun ComposeStageCard(
                     }
                 }
 
-                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -299,7 +355,7 @@ fun ComposeStageCard(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Text(
-                            text = "${form.quizQuestionCount} poll(s)",
+                            text = "${form.quizQuestionCount} / 20 poll(s)",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -307,10 +363,30 @@ fun ComposeStageCard(
                     Slider(
                         value = form.quizQuestionCount.toFloat(),
                         onValueChange = { onQuestionCountChange(it.roundToInt()) },
-                        valueRange = 1f..5f,
-                        steps = 3,
+                        valueRange = 1f..20f,
+                        steps = 18,
                         modifier = Modifier.testTag("quiz_count_slider")
                     )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(5, 10, 15, 20).forEach { preset ->
+                            FilterChip(
+                                selected = form.quizQuestionCount == preset,
+                                onClick = { onQuestionCountChange(preset) },
+                                label = { Text("$preset Quizzes") },
+                                modifier = Modifier.testTag("quiz_count_preset_$preset")
+                            )
+                        }
+                    }
+                    if (form.quizQuestionCount > 10) {
+                        Text(
+                            text = "Large batch (${form.quizQuestionCount} polls) sends safely with 1.5s spacing between Telegram polls.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
 
                 ImageToMcqUploadPanel(
@@ -369,6 +445,7 @@ fun ComposeStageCard(
                     }
                 )
             }
+            }
         }
     }
 }
@@ -409,15 +486,23 @@ fun GeneratingStageCard(
 @Composable
 fun TemporaryPreviewCard(
     draft: EphemeralDraft,
+    selectedPosterModel: PosterImageModel,
     posterPrompt: String,
     isGeneratingPoster: Boolean,
-    posterError: String?,
+    isEnhancingPoster: Boolean,
+    posterErrorInfo: PosterErrorInfo?,
+    onSelectPosterModel: (PosterImageModel) -> Unit,
     onPosterPromptChange: (String) -> Unit,
+    onEnhancePosterPrompt: () -> Unit,
     onGeneratePoster: () -> Unit,
+    onSwitchFallbackPosterModel: (PosterImageModel) -> Unit,
+    onDownloadPoster: (GeneratedPoster) -> Unit,
+    onApprovePoster: () -> Unit,
     onRemovePoster: () -> Unit,
     onUpdateNotice: ((NoticeDraft) -> NoticeDraft) -> Unit,
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
     onRemoveMcq: (Int) -> Unit,
+    onUpdateGalleryCaption: (String) -> Unit,
     onRejectAndClear: () -> Unit,
     onProceedToApproval: () -> Unit,
     modifier: Modifier = Modifier
@@ -462,11 +547,18 @@ fun TemporaryPreviewCard(
             is EphemeralDraft.Notice -> {
                 NoticePreviewEditor(
                     notice = draft.draft,
+                    selectedPosterModel = selectedPosterModel,
                     posterPrompt = posterPrompt,
                     isGeneratingPoster = isGeneratingPoster,
-                    posterError = posterError,
+                    isEnhancingPoster = isEnhancingPoster,
+                    posterErrorInfo = posterErrorInfo,
+                    onSelectPosterModel = onSelectPosterModel,
                     onPosterPromptChange = onPosterPromptChange,
+                    onEnhancePosterPrompt = onEnhancePosterPrompt,
                     onGeneratePoster = onGeneratePoster,
+                    onSwitchFallbackPosterModel = onSwitchFallbackPosterModel,
+                    onDownloadPoster = onDownloadPoster,
+                    onApprovePoster = onApprovePoster,
                     onRemovePoster = onRemovePoster,
                     onUpdateNotice = onUpdateNotice
                 )
@@ -481,6 +573,12 @@ fun TemporaryPreviewCard(
                     onRemoveMcq = onRemoveMcq
                 )
             }
+            is EphemeralDraft.GalleryMedia -> {
+                GalleryMediaPreviewEditor(
+                    draft = draft.draft,
+                    onCaptionChange = onUpdateGalleryCaption
+                )
+            }
         }
 
         val isReadyForApproval = when (draft) {
@@ -490,6 +588,9 @@ fun TemporaryPreviewCard(
             }
             is EphemeralDraft.Quiz -> {
                 draft.draft.items.isNotEmpty() && draft.draft.items.all { it.isTelegramValid }
+            }
+            is EphemeralDraft.GalleryMedia -> {
+                draft.draft.caption.length <= NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT
             }
         }
 
@@ -540,11 +641,18 @@ fun TemporaryPreviewCard(
 @Composable
 private fun NoticePreviewEditor(
     notice: NoticeDraft,
+    selectedPosterModel: PosterImageModel,
     posterPrompt: String,
     isGeneratingPoster: Boolean,
-    posterError: String?,
+    isEnhancingPoster: Boolean,
+    posterErrorInfo: PosterErrorInfo?,
+    onSelectPosterModel: (PosterImageModel) -> Unit,
     onPosterPromptChange: (String) -> Unit,
+    onEnhancePosterPrompt: () -> Unit,
     onGeneratePoster: () -> Unit,
+    onSwitchFallbackPosterModel: (PosterImageModel) -> Unit,
+    onDownloadPoster: (GeneratedPoster) -> Unit,
+    onApprovePoster: () -> Unit,
     onRemovePoster: () -> Unit,
     onUpdateNotice: ((NoticeDraft) -> NoticeDraft) -> Unit
 ) {
@@ -621,12 +729,19 @@ private fun NoticePreviewEditor(
             HorizontalDivider()
 
             PosterGeneratorPanel(
+                selectedModel = selectedPosterModel,
                 posterPrompt = posterPrompt,
                 poster = notice.poster,
                 isGenerating = isGeneratingPoster,
-                errorMessage = posterError,
+                isEnhancing = isEnhancingPoster,
+                errorInfo = posterErrorInfo,
+                onSelectModel = onSelectPosterModel,
                 onPromptChange = onPosterPromptChange,
+                onEnhancePromptClick = onEnhancePosterPrompt,
                 onGenerateClick = onGeneratePoster,
+                onSwitchFallbackModel = onSwitchFallbackPosterModel,
+                onDownloadPoster = onDownloadPoster,
+                onApprovePoster = onApprovePoster,
                 onRemovePoster = onRemovePoster
             )
 
@@ -671,17 +786,27 @@ private fun NoticePreviewEditor(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PosterGeneratorPanel(
+    selectedModel: PosterImageModel,
     posterPrompt: String,
     poster: GeneratedPoster?,
     isGenerating: Boolean,
-    errorMessage: String?,
+    isEnhancing: Boolean,
+    errorInfo: PosterErrorInfo?,
+    onSelectModel: (PosterImageModel) -> Unit,
     onPromptChange: (String) -> Unit,
+    onEnhancePromptClick: () -> Unit,
     onGenerateClick: () -> Unit,
+    onSwitchFallbackModel: (PosterImageModel) -> Unit,
+    onDownloadPoster: (GeneratedPoster) -> Unit,
+    onApprovePoster: () -> Unit,
     onRemovePoster: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var modelMenuExpanded by remember { mutableStateOf(false) }
+
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -715,14 +840,98 @@ fun PosterGeneratorPanel(
                 }
             }
 
+            ExposedDropdownMenuBox(
+                expanded = modelMenuExpanded,
+                onExpandedChange = {
+                    if (!isGenerating && !isEnhancing) {
+                        modelMenuExpanded = !modelMenuExpanded
+                    }
+                }
+            ) {
+                OutlinedTextField(
+                    value = selectedModel.displayName,
+                    onValueChange = {},
+                    readOnly = true,
+                    enabled = !isGenerating && !isEnhancing,
+                    label = { Text("Image Generation Model") },
+                    supportingText = { Text(selectedModel.shortHint) },
+                    trailingIcon = {
+                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = modelMenuExpanded)
+                    },
+                    modifier = Modifier
+                        .menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                        .fillMaxWidth()
+                        .testTag("poster_model_selector")
+                )
+                ExposedDropdownMenu(
+                    expanded = modelMenuExpanded,
+                    onDismissRequest = { modelMenuExpanded = false }
+                ) {
+                    PosterImageModel.entries.forEach { model ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text(model.displayName, style = MaterialTheme.typography.bodyMedium)
+                                    Text(
+                                        model.shortHint,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            },
+                            onClick = {
+                                onSelectModel(model)
+                                modelMenuExpanded = false
+                            },
+                            modifier = Modifier.testTag("poster_model_option_${model.name.lowercase()}")
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "AI Poster Prompt",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                TextButton(
+                    onClick = onEnhancePromptClick,
+                    enabled = !isGenerating && !isEnhancing && posterPrompt.isNotBlank(),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("enhance_poster_prompt_button")
+                ) {
+                    if (isEnhancing) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(15.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Enhancing…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = "Enhance poster prompt",
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Enhance Prompt")
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = posterPrompt,
                 onValueChange = onPromptChange,
-                enabled = !isGenerating,
-                label = { Text("AI Poster Prompt") },
-                placeholder = { Text("e.g., Modern blue & gold exam hall ticket reminder poster with clean icons") },
+                enabled = !isGenerating && !isEnhancing,
+                placeholder = { Text("e.g., future vision classes exam poster banao with royal blue & gold look") },
                 minLines = 2,
-                maxLines = 4,
+                maxLines = 5,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("ai_poster_prompt_input")
@@ -734,7 +943,7 @@ fun PosterGeneratorPanel(
             ) {
                 OutlinedButton(
                     onClick = onGenerateClick,
-                    enabled = !isGenerating && posterPrompt.isNotBlank(),
+                    enabled = !isGenerating && !isEnhancing && posterPrompt.isNotBlank(),
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
@@ -754,7 +963,7 @@ fun PosterGeneratorPanel(
                             modifier = Modifier.size(17.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (poster == null) "Generate AI Poster" else "Regenerate Poster")
+                        Text(if (poster == null) "Generate AI Poster" else "Regenerate")
                     }
                 }
 
@@ -779,35 +988,19 @@ fun PosterGeneratorPanel(
                 }
             }
 
-            if (!errorMessage.isNullOrBlank()) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.errorContainer
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Text(
-                            text = errorMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                    }
-                }
+            if (errorInfo != null) {
+                PosterQuotaWarningCard(
+                    errorInfo = errorInfo,
+                    onSwitchFallbackModel = onSwitchFallbackModel
+                )
             }
 
             if (poster != null) {
-                PosterImagePreview(poster = poster)
+                PosterImagePreview(
+                    poster = poster,
+                    onDownloadClick = { onDownloadPoster(poster) },
+                    onApproveSendClick = onApprovePoster
+                )
             }
         }
     }
@@ -816,6 +1009,8 @@ fun PosterGeneratorPanel(
 @Composable
 fun PosterImagePreview(
     poster: GeneratedPoster,
+    onDownloadClick: (() -> Unit)? = null,
+    onApproveSendClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val bitmap = remember(poster) {
@@ -830,7 +1025,7 @@ fun PosterImagePreview(
     if (bitmap != null) {
         Column(
             modifier = modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Image(
                 bitmap = bitmap,
@@ -843,10 +1038,51 @@ fun PosterImagePreview(
                     .testTag("generated_poster_preview")
             )
             Text(
-                text = "Poster ready in RAM (${(poster.imageBytes.size / 1024).coerceAtLeast(1)} KB) • Sends via sendPhoto",
+                text = "In RAM (${(poster.imageBytes.size / 1024).coerceAtLeast(1)} KB) • ${poster.modelUsed} • sendPhoto",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.tertiary
             )
+            if (onDownloadClick != null || onApproveSendClick != null) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (onDownloadClick != null) {
+                        OutlinedButton(
+                            onClick = onDownloadClick,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .testTag("download_poster_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = "Download poster image",
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Download", maxLines = 1)
+                        }
+                    }
+                    if (onApproveSendClick != null) {
+                        Button(
+                            onClick = onApproveSendClick,
+                            modifier = Modifier
+                                .weight(1.4f)
+                                .height(48.dp)
+                                .testTag("approve_send_poster_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.Send,
+                                contentDescription = null,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Approve & Send", maxLines = 1)
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -1258,6 +1494,11 @@ fun AdminApprovalCard(
             "1 Permanent Telegram Notice Message"
         }
         is EphemeralDraft.Quiz -> "${draft.draft.items.size} Permanent Telegram Quiz Poll(s)"
+        is EphemeralDraft.GalleryMedia -> if (draft.draft.media.kind == GalleryMediaKind.VIDEO) {
+            "1 Telegram Video (sendVideo)"
+        } else {
+            "1 Telegram Photo (sendPhoto)"
+        }
     }
 
     ElevatedCard(
@@ -1328,6 +1569,20 @@ fun AdminApprovalCard(
                                 .fillMaxWidth(0.55f)
                                 .align(Alignment.CenterHorizontally)
                         )
+                    }
+                    if (draft is EphemeralDraft.GalleryMedia) {
+                        HorizontalDivider()
+                        GalleryMediaPreviewContent(
+                            media = draft.draft.media,
+                            showInlineVideoPlayer = false
+                        )
+                        if (draft.draft.caption.isNotBlank()) {
+                            Text(
+                                text = "Caption: ${draft.draft.caption}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -1455,8 +1710,10 @@ fun AdminApprovalCard(
 fun PublishingStageCard(
     currentStep: Int,
     totalSteps: Int,
+    uploadProgress: Float? = null,
     modifier: Modifier = Modifier
 ) {
+    val percent = uploadProgress?.let { (it * 100f).roundToInt().coerceIn(0, 100) }
     ElevatedCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large
@@ -1470,11 +1727,18 @@ fun PublishingStageCard(
         ) {
             CircularProgressIndicator(modifier = Modifier.size(44.dp))
             Text(
-                text = "Publishing to Telegram ($currentStep of $totalSteps)…",
+                text = if (percent != null) {
+                    "Uploading to Telegram… $percent%"
+                } else {
+                    "Publishing to Telegram ($currentStep of $totalSteps)…"
+                },
                 style = MaterialTheme.typography.titleLarge
             )
             LinearProgressIndicator(
-                progress = { currentStep.toFloat() / totalSteps.coerceAtLeast(1) },
+                progress = {
+                    uploadProgress?.coerceIn(0f, 1f)
+                        ?: (currentStep.toFloat() / totalSteps.coerceAtLeast(1))
+                },
                 modifier = Modifier.fillMaxWidth()
             )
             Text(
@@ -1677,7 +1941,12 @@ fun PublishedClearedCard(
                 ) {
                     ReceiptRow(
                         "Broadcast Type",
-                        if (receipt.sentAsPhoto) "Notice Poster (sendPhoto)" else receipt.contentType.label
+                        when {
+                            receipt.sentAsVideo -> "Gallery Video (sendVideo)"
+                            receipt.contentType == ContentType.GALLERY_MEDIA && receipt.sentAsPhoto -> "Gallery Photo (sendPhoto)"
+                            receipt.sentAsPhoto -> "Notice Poster (sendPhoto)"
+                            else -> receipt.contentType.label
+                        }
                     )
                     ReceiptRow("Items Posted", "${receipt.postedCount}")
                     ReceiptRow("Telegram Message ID", "#${receipt.firstMessageId}")

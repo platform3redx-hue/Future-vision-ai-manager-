@@ -39,6 +39,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,11 +48,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.model.GeneratedPoster
+import com.example.model.PosterErrorInfo
+import com.example.model.SelectedGalleryMedia
 import com.example.model.WorkflowStage
 import com.example.ui.components.AdminApprovalCard
 import com.example.ui.components.CheckDetailsSection
@@ -67,7 +72,9 @@ import com.example.ui.components.TemporaryPreviewCard
 import com.example.ui.components.WorkflowStepper
 import com.example.viewmodel.ManagerViewModel
 import com.example.viewmodel.StudioTab
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ManagerScreen(
@@ -82,10 +89,26 @@ fun ManagerScreen(
     val pollResultsState by viewModel.pollResultsState.collectAsStateWithLifecycle()
     val composerPoster by viewModel.composerPoster.collectAsStateWithLifecycle()
     val isGeneratingPoster by viewModel.isGeneratingPoster.collectAsStateWithLifecycle()
+    val isEnhancingPoster by viewModel.isEnhancingPoster.collectAsStateWithLifecycle()
     val posterError by viewModel.posterError.collectAsStateWithLifecycle()
     val quizSourceImage by viewModel.quizSourceImage.collectAsStateWithLifecycle()
     val isLoadingSourceImage by viewModel.isLoadingSourceImage.collectAsStateWithLifecycle()
     val sourceImageError by viewModel.sourceImageError.collectAsStateWithLifecycle()
+    val selectedGalleryMedia by viewModel.selectedGalleryMedia.collectAsStateWithLifecycle()
+    val isLoadingGalleryMedia by viewModel.isLoadingGalleryMedia.collectAsStateWithLifecycle()
+    val galleryMediaError by viewModel.galleryMediaError.collectAsStateWithLifecycle()
+    val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+
+    val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+
+    LaunchedEffect(toastMessage) {
+        val msg = toastMessage ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(msg)
+        viewModel.consumeToastMessage()
+    }
 
     val quizImagePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -100,9 +123,49 @@ fun ManagerScreen(
         )
     }
 
-    val clipboardManager = LocalClipboardManager.current
-    val snackbarHostState = remember { SnackbarHostState() }
-    val scope = rememberCoroutineScope()
+    val galleryMediaPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachGalleryMedia(uri)
+        }
+    }
+    val launchGalleryMediaPicker: () -> Unit = {
+        galleryMediaPickerLauncher.launch(
+            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+        )
+    }
+
+    var pendingPosterToSave by remember { mutableStateOf<GeneratedPoster?>(null) }
+    val savePosterLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("image/*")
+    ) { uri ->
+        val poster = pendingPosterToSave
+        pendingPosterToSave = null
+        if (uri != null && poster != null) {
+            scope.launch {
+                val saved = withContext(Dispatchers.IO) {
+                    try {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(poster.imageBytes)
+                            out.flush()
+                        } != null
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+                if (saved) {
+                    snackbarHostState.showSnackbar("Poster downloaded!")
+                } else {
+                    snackbarHostState.showSnackbar("Could not save poster to that location.")
+                }
+            }
+        }
+    }
+    val launchPosterDownload: (GeneratedPoster) -> Unit = { poster ->
+        pendingPosterToSave = poster
+        savePosterLauncher.launch("future_vision_poster_${System.currentTimeMillis()}.${poster.fileExtension}")
+    }
 
     var showPolicySheet by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
@@ -201,11 +264,17 @@ fun ManagerScreen(
                                 generationError = generationError,
                                 composerPoster = composerPoster,
                                 isGeneratingPoster = isGeneratingPoster,
-                                posterError = posterError,
+                                isEnhancingPoster = isEnhancingPoster,
+                                posterErrorInfo = posterError,
                                 quizSourceImage = quizSourceImage,
                                 isLoadingSourceImage = isLoadingSourceImage,
                                 sourceImageError = sourceImageError,
+                                selectedGalleryMedia = selectedGalleryMedia,
+                                isLoadingGalleryMedia = isLoadingGalleryMedia,
+                                galleryMediaError = galleryMediaError,
                                 onPickQuizImage = launchQuizImagePicker,
+                                onPickGalleryMedia = launchGalleryMediaPicker,
+                                onDownloadPoster = launchPosterDownload,
                                 onRequestDiscard = { showDiscardDialog = true },
                                 onOpenCheckDetails = { viewModel.selectTab(StudioTab.CHECK_DETAILS) }
                             )
@@ -274,11 +343,17 @@ fun ManagerScreen(
                                         generationError = generationError,
                                         composerPoster = composerPoster,
                                         isGeneratingPoster = isGeneratingPoster,
-                                        posterError = posterError,
+                                        isEnhancingPoster = isEnhancingPoster,
+                                        posterErrorInfo = posterError,
                                         quizSourceImage = quizSourceImage,
                                         isLoadingSourceImage = isLoadingSourceImage,
                                         sourceImageError = sourceImageError,
+                                        selectedGalleryMedia = selectedGalleryMedia,
+                                        isLoadingGalleryMedia = isLoadingGalleryMedia,
+                                        galleryMediaError = galleryMediaError,
                                         onPickQuizImage = launchQuizImagePicker,
+                                        onPickGalleryMedia = launchGalleryMediaPicker,
+                                        onDownloadPoster = launchPosterDownload,
                                         onRequestDiscard = { showDiscardDialog = true },
                                         onOpenCheckDetails = { viewModel.selectTab(StudioTab.CHECK_DETAILS) }
                                     )
@@ -380,13 +455,19 @@ private fun WorkflowStageContent(
     viewModel: ManagerViewModel,
     formState: com.example.viewmodel.ComposerFormState,
     generationError: String?,
-    composerPoster: com.example.model.GeneratedPoster?,
+    composerPoster: GeneratedPoster?,
     isGeneratingPoster: Boolean,
-    posterError: String?,
+    isEnhancingPoster: Boolean,
+    posterErrorInfo: PosterErrorInfo?,
     quizSourceImage: com.example.model.QuizSourceImage?,
     isLoadingSourceImage: Boolean,
     sourceImageError: String?,
+    selectedGalleryMedia: SelectedGalleryMedia?,
+    isLoadingGalleryMedia: Boolean,
+    galleryMediaError: String?,
     onPickQuizImage: () -> Unit,
+    onPickGalleryMedia: () -> Unit,
+    onDownloadPoster: (GeneratedPoster) -> Unit,
     onRequestDiscard: () -> Unit,
     onOpenCheckDetails: () -> Unit
 ) {
@@ -403,21 +484,34 @@ private fun WorkflowStageContent(
                     errorMessage = generationError,
                     composerPoster = composerPoster,
                     isGeneratingPoster = isGeneratingPoster,
-                    posterError = posterError,
+                    isEnhancingPoster = isEnhancingPoster,
+                    posterErrorInfo = posterErrorInfo,
                     quizSourceImage = quizSourceImage,
                     isLoadingSourceImage = isLoadingSourceImage,
                     sourceImageError = sourceImageError,
+                    selectedGalleryMedia = selectedGalleryMedia,
+                    isLoadingGalleryMedia = isLoadingGalleryMedia,
+                    galleryMediaError = galleryMediaError,
                     onSelectContentType = viewModel::selectContentType,
                     onTopicChange = viewModel::updateTopicPrompt,
                     onAudienceChange = viewModel::updateAudience,
                     onSelectCategory = viewModel::selectNoticeCategory,
                     onSelectDifficulty = viewModel::selectQuizDifficulty,
                     onQuestionCountChange = viewModel::updateQuizQuestionCount,
+                    onSelectPosterModel = viewModel::selectPosterModel,
                     onPosterPromptChange = viewModel::updatePosterPrompt,
+                    onEnhancePosterPromptClick = viewModel::enhancePosterPrompt,
                     onGeneratePosterClick = viewModel::generateNoticePoster,
+                    onSwitchFallbackPosterModel = viewModel::retryPosterWithFallback,
+                    onDownloadPosterClick = onDownloadPoster,
+                    onApprovePosterClick = viewModel::approveNoticeWithPoster,
                     onRemovePosterClick = viewModel::removeNoticePoster,
                     onPickQuizImageClick = onPickQuizImage,
                     onRemoveQuizImageClick = viewModel::removeQuizSourceImage,
+                    onPickGalleryMediaClick = onPickGalleryMedia,
+                    onRemoveGalleryMediaClick = viewModel::removeGalleryMedia,
+                    onGalleryCaptionChange = viewModel::updateGalleryCaption,
+                    onProceedGalleryToPreviewClick = viewModel::proceedGalleryToPreview,
                     onGenerateClick = viewModel::generateDraft
                 )
             }
@@ -429,15 +523,23 @@ private fun WorkflowStageContent(
             is WorkflowStage.TemporaryPreview -> {
                 TemporaryPreviewCard(
                     draft = currentStage.draft,
+                    selectedPosterModel = formState.selectedPosterModel,
                     posterPrompt = formState.posterPrompt,
                     isGeneratingPoster = isGeneratingPoster,
-                    posterError = posterError,
+                    isEnhancingPoster = isEnhancingPoster,
+                    posterErrorInfo = posterErrorInfo,
+                    onSelectPosterModel = viewModel::selectPosterModel,
                     onPosterPromptChange = viewModel::updatePosterPrompt,
+                    onEnhancePosterPrompt = viewModel::enhancePosterPrompt,
                     onGeneratePoster = viewModel::generateNoticePoster,
+                    onSwitchFallbackPosterModel = viewModel::retryPosterWithFallback,
+                    onDownloadPoster = onDownloadPoster,
+                    onApprovePoster = viewModel::approveNoticeWithPoster,
                     onRemovePoster = viewModel::removeNoticePoster,
                     onUpdateNotice = viewModel::updateNoticeDraftInMemory,
                     onUpdateMcq = viewModel::updateMcqItemInMemory,
                     onRemoveMcq = viewModel::removeMcqItemInMemory,
+                    onUpdateGalleryCaption = viewModel::updateGalleryCaptionInMemory,
                     onRejectAndClear = onRequestDiscard,
                     onProceedToApproval = viewModel::proceedToAdminApproval
                 )
@@ -458,7 +560,8 @@ private fun WorkflowStageContent(
             is WorkflowStage.Publishing -> {
                 PublishingStageCard(
                     currentStep = currentStage.currentStepIndex,
-                    totalSteps = currentStage.totalSteps
+                    totalSteps = currentStage.totalSteps,
+                    uploadProgress = currentStage.uploadProgress
                 )
             }
 

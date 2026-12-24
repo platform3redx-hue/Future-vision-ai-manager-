@@ -203,4 +203,14 @@ interface TelegramApiService {
         @Part photo: MultipartBody.Part,
         @Part("caption") caption: RequestBody? = null
     ): Response<TelegramResponse<TelegramMessageResult>>
+
+    @Multipart
+    @POST
+    suspend fun sendVideo(
+        @Url url: String,
+        @Part("chat_id") chatId: RequestBody,
+        @Part video: MultipartBody.Part,
+        @Part("caption") caption: RequestBody? = null,
+        @Part("supports_streaming") supportsStreaming: RequestBody? = null
+    ): Response<TelegramResponse<TelegramMessageResult>>
 }

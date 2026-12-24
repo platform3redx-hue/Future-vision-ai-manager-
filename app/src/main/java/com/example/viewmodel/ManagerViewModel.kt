@@ -8,25 +8,32 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.AiContentRepository
 import com.example.data.ConnectionSettingsStore
 import com.example.data.DiscoveredTelegramGroup
+import com.example.data.GalleryMediaHelper
 import com.example.data.GeminiConfig
 import com.example.data.ImageCompressionHelper
 import com.example.data.PollResultsStore
+import com.example.data.PosterGenerationException
 import com.example.data.TelegramChannelStatus
 import com.example.data.TelegramConfig
 import com.example.data.TelegramRepository
 import com.example.model.ContentType
 import com.example.model.EphemeralDraft
+import com.example.model.GalleryMediaDraft
+import com.example.model.GalleryMediaKind
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
 import com.example.model.PollLeaderboardCalculator
 import com.example.model.PollResultsSummary
+import com.example.model.PosterErrorInfo
+import com.example.model.PosterImageModel
 import com.example.model.PublishedPollRecord
 import com.example.model.PublishReceipt
 import com.example.model.QuizDifficulty
 import com.example.model.QuizDraft
 import com.example.model.QuizSourceImage
+import com.example.model.SelectedGalleryMedia
 import com.example.model.StudentLeaderboardRow
 import com.example.model.TOPIC_ALL_QUIZZES
 import com.example.model.WorkflowStage
@@ -41,7 +48,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 private const val TAG = "ManagerViewModel"
-private const val POLL_PUBLISH_SPACING_MS = 1_200L
+private const val POLL_PUBLISH_SPACING_MS = 1_500L
 
 data class ComposerFormState(
     val contentType: ContentType = ContentType.NOTICE,
@@ -56,7 +63,9 @@ data class ComposerFormState(
         ""
     },
     val savedGroupName: String = "",
-    val posterPrompt: String = ""
+    val posterPrompt: String = "",
+    val selectedPosterModel: PosterImageModel = PosterImageModel.GEMINI_3_1_FLASH_IMAGE,
+    val galleryCaption: String = ""
 )
 
 sealed interface ChannelCheckState {
@@ -122,8 +131,11 @@ class ManagerViewModel(
     private val _isGeneratingPoster = MutableStateFlow(false)
     val isGeneratingPoster: StateFlow<Boolean> = _isGeneratingPoster.asStateFlow()
 
-    private val _posterError = MutableStateFlow<String?>(null)
-    val posterError: StateFlow<String?> = _posterError.asStateFlow()
+    private val _isEnhancingPoster = MutableStateFlow(false)
+    val isEnhancingPoster: StateFlow<Boolean> = _isEnhancingPoster.asStateFlow()
+
+    private val _posterError = MutableStateFlow<PosterErrorInfo?>(null)
+    val posterError: StateFlow<PosterErrorInfo?> = _posterError.asStateFlow()
 
     private val _quizSourceImage = MutableStateFlow<QuizSourceImage?>(null)
     val quizSourceImage: StateFlow<QuizSourceImage?> = _quizSourceImage.asStateFlow()
@@ -133,6 +145,18 @@ class ManagerViewModel(
 
     private val _sourceImageError = MutableStateFlow<String?>(null)
     val sourceImageError: StateFlow<String?> = _sourceImageError.asStateFlow()
+
+    private val _selectedGalleryMedia = MutableStateFlow<SelectedGalleryMedia?>(null)
+    val selectedGalleryMedia: StateFlow<SelectedGalleryMedia?> = _selectedGalleryMedia.asStateFlow()
+
+    private val _isLoadingGalleryMedia = MutableStateFlow(false)
+    val isLoadingGalleryMedia: StateFlow<Boolean> = _isLoadingGalleryMedia.asStateFlow()
+
+    private val _galleryMediaError = MutableStateFlow<String?>(null)
+    val galleryMediaError: StateFlow<String?> = _galleryMediaError.asStateFlow()
+
+    private val _toastMessage = MutableStateFlow<String?>(null)
+    val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
     private val _channelCheckState = MutableStateFlow<ChannelCheckState>(ChannelCheckState.Idle)
     val channelCheckState: StateFlow<ChannelCheckState> = _channelCheckState.asStateFlow()
@@ -313,7 +337,7 @@ class ManagerViewModel(
     }
 
     fun updateQuizQuestionCount(count: Int) {
-        _formState.update { it.copy(quizQuestionCount = count.coerceIn(1, 5)) }
+        _formState.update { it.copy(quizQuestionCount = AiContentRepository.clampQuizCount(count)) }
     }
 
     fun updateTargetChatId(chatId: String) {
@@ -393,15 +417,79 @@ class ManagerViewModel(
         }
     }
 
+    fun consumeToastMessage() {
+        _toastMessage.value = null
+    }
+
+    fun selectPosterModel(model: PosterImageModel) {
+        _formState.update { it.copy(selectedPosterModel = model) }
+        _posterError.value = null
+    }
+
     fun updatePosterPrompt(value: String) {
         _formState.update { it.copy(posterPrompt = value) }
         _posterError.value = null
     }
 
+    fun enhancePosterPrompt() {
+        val rawIdea = _formState.value.posterPrompt.trim()
+        if (rawIdea.isBlank()) {
+            _posterError.value = PosterErrorInfo(
+                modelName = _formState.value.selectedPosterModel.modelId,
+                reason = "Enter a short Hinglish or English idea in the AI Poster Prompt box first."
+            )
+            return
+        }
+        if (_isEnhancingPoster.value || _isGeneratingPoster.value) return
+
+        val stage = _workflowStage.value
+        val existingNotice = when (stage) {
+            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            else -> null
+        }
+
+        _isEnhancingPoster.value = true
+        _posterError.value = null
+
+        viewModelScope.launch {
+            try {
+                val enhanced = aiRepository.enhancePosterPrompt(
+                    rawIdea = rawIdea,
+                    noticeTitleHint = existingNotice?.title ?: _formState.value.topicPrompt.trim().take(80),
+                    categoryHint = existingNotice?.category ?: _formState.value.noticeCategory.label
+                )
+                _formState.update { it.copy(posterPrompt = enhanced) }
+                _toastMessage.value = "Prompt enhanced! Review or tap Generate Poster."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Poster prompt enhancement failed: ${e.javaClass.simpleName}")
+                _posterError.value = PosterErrorInfo(
+                    modelName = "Prompt Enhancer",
+                    reason = GeminiConfig.redactSensitive(e.localizedMessage)
+                        .ifBlank { "Unable to enhance prompt right now. Please try again." }
+                )
+            } finally {
+                _isEnhancingPoster.value = false
+            }
+        }
+    }
+
+    fun retryPosterWithFallback(model: PosterImageModel) {
+        _formState.update { it.copy(selectedPosterModel = model) }
+        _posterError.value = null
+        generateNoticePoster()
+    }
+
     fun generateNoticePoster() {
         val currentPrompt = _formState.value.posterPrompt.trim()
+        val activeModel = _formState.value.selectedPosterModel
         if (currentPrompt.isBlank()) {
-            _posterError.value = "Enter an AI Poster Prompt to generate a visual poster."
+            _posterError.value = PosterErrorInfo(
+                modelName = activeModel.modelId,
+                reason = "Enter an AI Poster Prompt to generate a visual poster."
+            )
             return
         }
         if (_isGeneratingPoster.value) return
@@ -420,6 +508,7 @@ class ManagerViewModel(
             try {
                 val poster = aiRepository.generatePoster(
                     prompt = currentPrompt,
+                    selectedModel = activeModel,
                     noticeTitleHint = existingNotice?.title ?: _formState.value.topicPrompt.trim().take(80),
                     categoryHint = existingNotice?.category ?: _formState.value.noticeCategory.label
                 )
@@ -437,16 +526,48 @@ class ManagerViewModel(
                         EphemeralDraft.Notice(liveNoticeDraft.draft.copy(poster = poster))
                     )
                 }
+                _toastMessage.value = "Poster ready in RAM via ${activeModel.displayName}."
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: PosterGenerationException) {
+                Log.w(TAG, "AI poster generation error on ${e.errorInfo.modelName} (quota=${e.errorInfo.isQuotaOrRateLimit})")
+                _posterError.value = e.errorInfo
             } catch (e: Exception) {
                 Log.e(TAG, "AI poster generation failed: ${e.javaClass.simpleName}")
-                _posterError.value = GeminiConfig.redactSensitive(e.localizedMessage)
-                    .ifBlank { "Unable to generate poster. Check GEMINI_API_KEY and try again." }
+                _posterError.value = PosterErrorInfo(
+                    modelName = activeModel.modelId,
+                    reason = GeminiConfig.redactSensitive(e.localizedMessage)
+                        .ifBlank { "Unable to generate poster. Check GEMINI_API_KEY and try again." },
+                    suggestedFallbackModel = activeModel.fallbackCandidates().firstOrNull()
+                )
             } finally {
                 _isGeneratingPoster.value = false
             }
         }
+    }
+
+    fun approveNoticeWithPoster() {
+        val stage = _workflowStage.value
+        val activeNoticeDraft = when (stage) {
+            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            else -> null
+        }
+        val poster = activeNoticeDraft?.poster ?: _composerPoster.value ?: return
+        val form = _formState.value
+
+        val draftToApprove = activeNoticeDraft?.copy(poster = poster) ?: NoticeDraft(
+            title = form.topicPrompt.trim().take(80).ifBlank { "Official Announcement" },
+            category = form.noticeCategory.label,
+            audience = form.audience.trim(),
+            body = form.topicPrompt.trim().ifBlank { form.posterPrompt.trim() },
+            actionNote = "",
+            poster = poster
+        )
+        _workflowStage.value = WorkflowStage.AdminApproval(
+            draft = EphemeralDraft.Notice(draftToApprove),
+            adminConfirmed = false
+        )
     }
 
     fun removeNoticePoster() {
@@ -463,6 +584,71 @@ class ManagerViewModel(
                 EphemeralDraft.Notice(noticeDraft.draft.copy(poster = null))
             )
         }
+    }
+
+    fun attachGalleryMedia(uri: Uri) {
+        if (_isLoadingGalleryMedia.value) return
+        _isLoadingGalleryMedia.value = true
+        _galleryMediaError.value = null
+        _generationError.value = null
+
+        viewModelScope.launch {
+            GalleryMediaHelper.inspectAndValidate(getApplication(), uri)
+                .onSuccess { selected ->
+                    _selectedGalleryMedia.value = selected
+                    _galleryMediaError.value = null
+                }
+                .onFailure { err ->
+                    _galleryMediaError.value = err.localizedMessage
+                        ?: "Could not validate the selected photo or video."
+                }
+            _isLoadingGalleryMedia.value = false
+        }
+    }
+
+    fun removeGalleryMedia() {
+        _selectedGalleryMedia.value = null
+        _galleryMediaError.value = null
+    }
+
+    fun updateGalleryCaption(caption: String) {
+        val limited = caption.take(NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT)
+        _formState.update { it.copy(galleryCaption = limited) }
+    }
+
+    fun updateGalleryCaptionInMemory(caption: String) {
+        val limited = caption.take(NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT)
+        _formState.update { it.copy(galleryCaption = limited) }
+        val stage = _workflowStage.value
+        val currentDraft = when (stage) {
+            is WorkflowStage.TemporaryPreview -> stage.draft as? EphemeralDraft.GalleryMedia
+            is WorkflowStage.PublishFailed -> stage.draft as? EphemeralDraft.GalleryMedia
+            else -> null
+        } ?: return
+        _workflowStage.value = WorkflowStage.TemporaryPreview(
+            EphemeralDraft.GalleryMedia(currentDraft.draft.copy(caption = limited))
+        )
+    }
+
+    fun proceedGalleryToPreview() {
+        val media = _selectedGalleryMedia.value
+        if (media == null) {
+            _galleryMediaError.value = "Select a photo or video from your gallery first."
+            return
+        }
+        _galleryMediaError.value = null
+        _workflowStage.value = WorkflowStage.TemporaryPreview(
+            EphemeralDraft.GalleryMedia(
+                GalleryMediaDraft(
+                    media = media,
+                    caption = _formState.value.galleryCaption
+                )
+            )
+        )
+    }
+
+    fun showToast(message: String) {
+        _toastMessage.value = message
     }
 
     fun attachQuizSourceImage(uri: Uri) {
@@ -492,6 +678,10 @@ class ManagerViewModel(
 
     fun generateDraft() {
         val currentForm = _formState.value
+        if (currentForm.contentType == ContentType.GALLERY_MEDIA) {
+            proceedGalleryToPreview()
+            return
+        }
         val activeSourceImage = if (currentForm.contentType == ContentType.MCQ_QUIZ) {
             _quizSourceImage.value
         } else {
@@ -526,6 +716,7 @@ class ManagerViewModel(
                             try {
                                 val generated = aiRepository.generatePoster(
                                     prompt = currentForm.posterPrompt,
+                                    selectedModel = currentForm.selectedPosterModel,
                                     noticeTitleHint = notice.title,
                                     categoryHint = notice.category
                                 )
@@ -533,9 +724,16 @@ class ManagerViewModel(
                                 generated
                             } catch (e: CancellationException) {
                                 throw e
+                            } catch (e: PosterGenerationException) {
+                                _posterError.value = e.errorInfo
+                                null
                             } catch (e: Exception) {
-                                _posterError.value = GeminiConfig.redactSensitive(e.localizedMessage)
-                                    .ifBlank { "Poster could not be generated; you can retry in Preview." }
+                                _posterError.value = PosterErrorInfo(
+                                    modelName = currentForm.selectedPosterModel.modelId,
+                                    reason = GeminiConfig.redactSensitive(e.localizedMessage)
+                                        .ifBlank { "Poster could not be generated; you can retry in Preview." },
+                                    suggestedFallbackModel = currentForm.selectedPosterModel.fallbackCandidates().firstOrNull()
+                                )
                                 null
                             }
                         } else {
@@ -559,6 +757,11 @@ class ManagerViewModel(
                             )
                         }
                         EphemeralDraft.Quiz(quiz)
+                    }
+                    ContentType.GALLERY_MEDIA -> {
+                        val media = _selectedGalleryMedia.value
+                            ?: throw IllegalStateException("Select a gallery photo or video first.")
+                        EphemeralDraft.GalleryMedia(GalleryMediaDraft(media, currentForm.galleryCaption))
                     }
                 }
                 _workflowStage.value = WorkflowStage.TemporaryPreview(draft)
@@ -650,9 +853,11 @@ class ManagerViewModel(
         _generationError.value = null
         _posterError.value = null
         _sourceImageError.value = null
+        _galleryMediaError.value = null
         _composerPoster.value = null
         _quizSourceImage.value = null
-        _formState.update { it.copy(topicPrompt = "", posterPrompt = "") }
+        _selectedGalleryMedia.value = null
+        _formState.update { it.copy(topicPrompt = "", posterPrompt = "", galleryCaption = "") }
         Log.i(TAG, "Temporary draft rejected and cleared from memory.")
     }
 
@@ -785,16 +990,66 @@ class ManagerViewModel(
                         )
                     )
                 }
+
+                is EphemeralDraft.GalleryMedia -> {
+                    val mediaDraft = draftToPublish.draft
+                    _workflowStage.value = WorkflowStage.Publishing(
+                        draft = draftToPublish,
+                        currentStepIndex = 1,
+                        totalSteps = 1,
+                        uploadProgress = 0f
+                    )
+                    telegramRepository.publishGalleryMedia(
+                        context = getApplication(),
+                        targetChatId = chatId,
+                        media = mediaDraft.media,
+                        caption = mediaDraft.caption,
+                        onProgress = { progress ->
+                            _workflowStage.value = WorkflowStage.Publishing(
+                                draft = draftToPublish,
+                                currentStepIndex = 1,
+                                totalSteps = 1,
+                                uploadProgress = progress
+                            )
+                        }
+                    ).onSuccess { result ->
+                        val isVideo = result.kind == GalleryMediaKind.VIDEO
+                        _toastMessage.value = if (isVideo) {
+                            "Video sent to Telegram!"
+                        } else {
+                            "Photo sent to Telegram!"
+                        }
+                        clearAfterSuccessfulPublish(
+                            PublishReceipt(
+                                contentType = ContentType.GALLERY_MEDIA,
+                                postedCount = 1,
+                                firstMessageId = result.messageId,
+                                sentAsPhoto = !isVideo,
+                                sentAsVideo = isVideo
+                            )
+                        )
+                    }.onFailure { err ->
+                        val msg = err.localizedMessage
+                            ?: "Failed to upload ${mediaDraft.media.kind.label.lowercase()} to Telegram."
+                        _toastMessage.value = msg
+                        _workflowStage.value = WorkflowStage.PublishFailed(
+                            draft = draftToPublish,
+                            errorMessage = msg
+                        )
+                    }
+                }
             }
         }
     }
 
     private fun clearAfterSuccessfulPublish(receipt: PublishReceipt) {
-        _formState.update { it.copy(topicPrompt = "", posterPrompt = "") }
+        _formState.update { it.copy(topicPrompt = "", posterPrompt = "", galleryCaption = "") }
         _composerPoster.value = null
         _quizSourceImage.value = null
+        _selectedGalleryMedia.value = null
         _posterError.value = null
         _sourceImageError.value = null
+        _galleryMediaError.value = null
         _generationError.value = null
         _workflowStage.value = WorkflowStage.PublishedAndCleared(receipt)
         Log.i(TAG, "Published permanently to Telegram; temporary draft cleared from RAM.")

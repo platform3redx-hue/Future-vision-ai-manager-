@@ -2,7 +2,8 @@ package com.example.model
 
 enum class ContentType(val label: String) {
     NOTICE("Notice"),
-    MCQ_QUIZ("MCQ Quiz")
+    MCQ_QUIZ("MCQ Quiz"),
+    GALLERY_MEDIA("Gallery")
 }
 
 enum class NoticeCategory(val label: String) {
@@ -20,13 +21,61 @@ enum class QuizDifficulty(val label: String) {
 }
 
 /**
+ * Current Gemini image-capable models selectable inside the AI Poster Generator.
+ * Avoids any hardcoded preview-only model lock-in.
+ */
+enum class PosterImageModel(
+    val modelId: String,
+    val displayName: String,
+    val shortHint: String
+) {
+    GEMINI_3_1_FLASH_IMAGE(
+        modelId = "gemini-3.1-flash-image",
+        displayName = "Gemini 3.1 Flash Image",
+        shortHint = "Fast & balanced (Recommended)"
+    ),
+    GEMINI_3_PRO_IMAGE(
+        modelId = "gemini-3-pro-image",
+        displayName = "Gemini 3 Pro Image",
+        shortHint = "Highest detail & crisp text"
+    ),
+    GEMINI_2_5_FLASH_IMAGE(
+        modelId = "gemini-2.5-flash-image",
+        displayName = "Gemini 2.5 Flash Image",
+        shortHint = "Stable production fallback"
+    );
+
+    fun fallbackCandidates(): List<PosterImageModel> =
+        entries.filter { it != this }
+}
+
+/**
+ * Structured, UI-safe error payload for AI Poster generation.
+ * Never exposes raw JSON dumps or stack traces in the UI.
+ */
+data class PosterErrorInfo(
+    val modelName: String,
+    val reason: String,
+    val isQuotaOrRateLimit: Boolean = false,
+    val retryAfterSeconds: Int? = null,
+    val retryUntilEpochMs: Long? = null,
+    val suggestedFallbackModel: PosterImageModel? = null
+) {
+    companion object {
+        const val RATE_LIMIT_DASHBOARD_URL = "https://aistudio.google.com/rate-limit"
+        const val RATE_LIMIT_DOCS_URL = "https://aistudio.google.com/docs/rate-limits"
+    }
+}
+
+/**
  * Ephemeral AI-generated poster held strictly in RAM for Notice broadcasts.
  * Never written to disk, database, or cache.
  */
 data class GeneratedPoster(
     val imageBytes: ByteArray,
     val mimeType: String = "image/jpeg",
-    val prompt: String = ""
+    val prompt: String = "",
+    val modelUsed: String = PosterImageModel.GEMINI_3_1_FLASH_IMAGE.modelId
 ) {
     val fileExtension: String
         get() = when {
@@ -40,13 +89,15 @@ data class GeneratedPoster(
         if (other !is GeneratedPoster) return false
         return imageBytes.contentEquals(other.imageBytes) &&
             mimeType == other.mimeType &&
-            prompt == other.prompt
+            prompt == other.prompt &&
+            modelUsed == other.modelUsed
     }
 
     override fun hashCode(): Int {
         var result = imageBytes.contentHashCode()
         result = 31 * result + mimeType.hashCode()
         result = 31 * result + prompt.hashCode()
+        result = 31 * result + modelUsed.hashCode()
         return result
     }
 }
@@ -75,6 +126,54 @@ data class QuizSourceImage(
         return result
     }
 }
+
+enum class GalleryMediaKind(val label: String, val maxBytes: Long, val maxLabel: String) {
+    PHOTO("Photo", 10L * 1024L * 1024L, "10 MB"),
+    VIDEO("Video", 50L * 1024L * 1024L, "50 MB")
+}
+
+data class SelectedGalleryMedia(
+    val uriString: String,
+    val displayName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val kind: GalleryMediaKind
+) {
+    val fileExtension: String
+        get() = when {
+            mimeType.contains("png", ignoreCase = true) -> "png"
+            mimeType.contains("webp", ignoreCase = true) -> "webp"
+            mimeType.contains("quicktime", ignoreCase = true) -> "mov"
+            mimeType.contains("webm", ignoreCase = true) -> "webm"
+            mimeType.contains("mp4", ignoreCase = true) -> "mp4"
+            kind == GalleryMediaKind.VIDEO -> "mp4"
+            else -> "jpg"
+        }
+
+    val formattedSize: String
+        get() = formatFileSize(sizeBytes)
+
+    companion object {
+        val ALLOWED_PHOTO_MIMES = setOf("image/jpeg", "image/jpg", "image/png", "image/webp")
+        val ALLOWED_VIDEO_MIMES = setOf("video/mp4", "video/quicktime", "video/webm")
+
+        fun formatFileSize(bytes: Long): String {
+            if (bytes <= 0L) return "Unknown size"
+            val kb = bytes / 1024.0
+            val mb = kb / 1024.0
+            return if (mb >= 1.0) {
+                String.format("%.1f MB", mb)
+            } else {
+                String.format("%.0f KB", kb.coerceAtLeast(1.0))
+            }
+        }
+    }
+}
+
+data class GalleryMediaDraft(
+    val media: SelectedGalleryMedia,
+    val caption: String = ""
+)
 
 data class NoticeDraft(
     val title: String,
@@ -161,13 +260,15 @@ sealed interface EphemeralDraft {
         val draft: QuizDraft,
         val publishedItemIndices: Set<Int> = emptySet()
     ) : EphemeralDraft
+    data class GalleryMedia(val draft: GalleryMediaDraft) : EphemeralDraft
 }
 
 data class PublishReceipt(
     val contentType: ContentType,
     val postedCount: Int,
     val firstMessageId: Long,
-    val sentAsPhoto: Boolean = false
+    val sentAsPhoto: Boolean = false,
+    val sentAsVideo: Boolean = false
 )
 
 sealed interface WorkflowStage {
@@ -181,7 +282,8 @@ sealed interface WorkflowStage {
     data class Publishing(
         val draft: EphemeralDraft,
         val currentStepIndex: Int,
-        val totalSteps: Int
+        val totalSteps: Int,
+        val uploadProgress: Float? = null
     ) : WorkflowStage
     data class PublishFailed(
         val draft: EphemeralDraft,

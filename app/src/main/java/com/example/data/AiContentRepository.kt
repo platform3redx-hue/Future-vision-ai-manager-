@@ -6,6 +6,8 @@ import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
+import com.example.model.PosterErrorInfo
+import com.example.model.PosterImageModel
 import com.example.model.QuizDifficulty
 import com.example.model.QuizDraft
 import com.example.model.QuizSourceImage
@@ -30,16 +32,19 @@ private const val TAG = "AiContentRepo"
 private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 private const val PRIMARY_MODEL = "gemini-4-hydrogen"
 private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val PRIMARY_IMAGE_MODEL = "gemini-3.1-flash-image"
-private const val FALLBACK_IMAGE_MODEL = "gemini-2.5-flash-image"
 private const val PRIMARY_TIMEOUT_MS = 25_000L
 private const val FALLBACK_TIMEOUT_MS = 35_000L
 private const val IMAGE_TIMEOUT_MS = 45_000L
 
 private class GeminiHttpException(
     val statusCode: Int,
-    override val message: String
+    override val message: String,
+    val rawErrorBody: String = ""
 ) : IOException(message)
+
+class PosterGenerationException(
+    val errorInfo: PosterErrorInfo
+) : IllegalStateException(errorInfo.reason)
 
 class AiContentRepository {
 
@@ -52,7 +57,7 @@ class AiContentRepository {
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cache(null)
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(35, TimeUnit.SECONDS)
+        .readTimeout(65, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
@@ -243,7 +248,9 @@ class AiContentRepository {
 
     private suspend fun executePayloadsWithFallback(
         primaryPayload: JSONObject,
-        fallbackPayload: JSONObject
+        fallbackPayload: JSONObject,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS
     ): String {
         if (!GeminiConfig.isConfigured()) {
             throw IllegalStateException(
@@ -252,7 +259,7 @@ class AiContentRepository {
         }
 
         try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) {
+            return withTimeout(primaryTimeoutMs) {
                 executeGeminiRequest(PRIMARY_MODEL, primaryPayload)
             }
         } catch (e: TimeoutCancellationException) {
@@ -267,7 +274,7 @@ class AiContentRepository {
             Log.w(TAG, "Primary Gemini model hit transient error; failing over to fallback.")
         }
 
-        return withTimeout(FALLBACK_TIMEOUT_MS) {
+        return withTimeout(fallbackTimeoutMs) {
             executeGeminiRequest(FALLBACK_MODEL, fallbackPayload)
         }
     }
@@ -276,7 +283,9 @@ class AiContentRepository {
         systemInstruction: String,
         userPrompt: String,
         schema: JSONObject,
-        maxOutputTokens: Int
+        maxOutputTokens: Int,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS
     ): String {
         val primaryPayload = buildRequestPayload(
             systemInstruction = systemInstruction,
@@ -292,7 +301,12 @@ class AiContentRepository {
             maxOutputTokens = maxOutputTokens,
             thinkingLevel = "MINIMAL"
         )
-        return executePayloadsWithFallback(primaryPayload, fallbackPayload)
+        return executePayloadsWithFallback(
+            primaryPayload = primaryPayload,
+            fallbackPayload = fallbackPayload,
+            primaryTimeoutMs = primaryTimeoutMs,
+            fallbackTimeoutMs = fallbackTimeoutMs
+        )
     }
 
     suspend fun generateNotice(
@@ -351,7 +365,7 @@ class AiContentRepository {
         difficulty: QuizDifficulty,
         questionCount: Int
     ): QuizDraft {
-        val clampedCount = questionCount.coerceIn(1, 5)
+        val clampedCount = clampQuizCount(questionCount)
         val instruction = "You are Future Vision AI Manager, an educational assessment designer for Telegram Quiz Polls. " +
             "Every question MUST be strictly under 260 characters. " +
             "Every question MUST have exactly 4 answer options, each strictly under 90 characters. " +
@@ -359,17 +373,20 @@ class AiContentRepository {
             "Ensure exactly one option is unambiguously correct and correctOptionIndex matches it (0-3)."
 
         val prompt = buildString {
-            append("Generate exactly $clampedCount multiple-choice quiz question(s).\n")
+            append("Generate exactly $clampedCount distinct multiple-choice quiz question(s).\n")
             append("Difficulty: ${difficulty.label}\n")
             append("Topic / Syllabus Focus: ${topic.trim()}\n")
             append("Remember Telegram Quiz Poll limits: question < 260 chars, 4 options each < 90 chars, explanation < 180 chars.")
         }
 
+        val isLargeBatch = clampedCount > 5
         val jsonString = generateJsonWithFallback(
             systemInstruction = instruction,
             userPrompt = prompt,
             schema = buildQuizSchemaJson(),
-            maxOutputTokens = 8192
+            maxOutputTokens = if (isLargeBatch) 16384 else 8192,
+            primaryTimeoutMs = if (isLargeBatch) 45_000L else PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = if (isLargeBatch) 60_000L else FALLBACK_TIMEOUT_MS
         )
 
         return parseQuizDraftJson(
@@ -391,18 +408,18 @@ class AiContentRepository {
         if (sourceImage.imageBytes.isEmpty()) {
             throw IllegalArgumentException("Selected image is empty. Please upload another JPEG or PNG.")
         }
-        val clampedCount = questionCount.coerceIn(1, 5)
+        val clampedCount = clampQuizCount(questionCount)
         val instruction = "You are Future Vision AI Manager, an expert OCR vision reader and educational assessment designer for Telegram Quiz Polls. " +
             "First read all visible text, formulas, diagrams, and notes in the image accurately. " +
             "Summarize the key educational concepts in extractedConcepts (1-3 concise sentences). " +
-            "Then generate exactly $clampedCount multiple-choice quiz question(s) grounded ONLY in the content extracted from the image. " +
+            "Then generate exactly $clampedCount distinct multiple-choice quiz question(s) grounded ONLY in the content extracted from the image. " +
             "Every question MUST be strictly under 260 characters. " +
             "Every question MUST have exactly 4 answer options, each strictly under 90 characters. " +
             "Every explanation MUST be strictly under 180 characters. " +
             "Ensure exactly one option is unambiguously correct and correctOptionIndex matches it (0-3)."
 
         val prompt = buildString {
-            append("Extract text and key educational concepts from this image and create exactly $clampedCount MCQ quiz question(s).\n")
+            append("Extract text and key educational concepts from this image and create exactly $clampedCount distinct MCQ quiz question(s).\n")
             append("Difficulty: ${difficulty.label}\n")
             if (optionalFocusPrompt.isNotBlank()) {
                 append("Additional admin focus instructions: ${optionalFocusPrompt.trim()}\n")
@@ -410,6 +427,8 @@ class AiContentRepository {
             append("Remember Telegram Quiz Poll limits: question < 260 chars, 4 options each < 90 chars, explanation < 180 chars.")
         }
 
+        val isLargeBatch = clampedCount > 5
+        val tokenBudget = if (isLargeBatch) 16384 else 8192
         val schema = buildQuizSchemaJson()
         val primaryPayload = buildMultimodalPayload(
             systemInstruction = instruction,
@@ -417,7 +436,7 @@ class AiContentRepository {
             imageBytes = sourceImage.imageBytes,
             mimeType = sourceImage.mimeType,
             schema = schema,
-            maxOutputTokens = 8192,
+            maxOutputTokens = tokenBudget,
             thinkingLevel = "LOW"
         )
         val fallbackPayload = buildMultimodalPayload(
@@ -426,11 +445,16 @@ class AiContentRepository {
             imageBytes = sourceImage.imageBytes,
             mimeType = sourceImage.mimeType,
             schema = schema,
-            maxOutputTokens = 8192,
+            maxOutputTokens = tokenBudget,
             thinkingLevel = "MINIMAL"
         )
 
-        val jsonString = executePayloadsWithFallback(primaryPayload, fallbackPayload)
+        val jsonString = executePayloadsWithFallback(
+            primaryPayload = primaryPayload,
+            fallbackPayload = fallbackPayload,
+            primaryTimeoutMs = if (isLargeBatch) 45_000L else PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = if (isLargeBatch) 60_000L else FALLBACK_TIMEOUT_MS
+        )
         Log.i(TAG, "Image-to-MCQ draft extracted and generated in memory.")
         return parseQuizDraftJson(
             jsonString = jsonString,
@@ -489,17 +513,80 @@ class AiContentRepository {
     }
 
     /**
+     * Rewrites short Hinglish or English poster ideas into a crisp, detailed professional
+     * poster prompt (layout, visual hierarchy, color theme, clean typography zones, lighting, aspect ratio).
+     */
+    suspend fun enhancePosterPrompt(
+        rawIdea: String,
+        noticeTitleHint: String = "",
+        categoryHint: String = ""
+    ): String {
+        val cleanIdea = rawIdea.trim()
+        if (cleanIdea.isBlank()) {
+            throw IllegalArgumentException("Enter a short idea in the AI Poster Prompt box first.")
+        }
+
+        val systemInstruction = "You are a senior visual art director specializing in modern educational posters for Indian student communities (supporting English and Hinglish input). " +
+            "Rewrite the user's short idea into ONE crisp, detailed, ready-to-generate image prompt. " +
+            "Explicitly describe: (1) vertical 3:4 portrait layout and visual hierarchy, " +
+            "(2) clean typography zones with legible headline placement (never cluttered text), " +
+            "(3) cohesive color theme (default royal blue, cyan, and warm gold unless user requested others), " +
+            "(4) lighting, depth, academic icons/imagery, and polished modern studio aesthetic. " +
+            "Return JSON matching the schema with no markdown fences."
+
+        val schema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("enhancedPrompt", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "Single refined English poster generation prompt between 45 and 110 words")
+                })
+            })
+            put("required", JSONArray(listOf("enhancedPrompt")))
+        }
+
+        val userPrompt = buildString {
+            append("Short idea: ").append(cleanIdea).append('\n')
+            if (categoryHint.isNotBlank()) {
+                append("Category: ").append(categoryHint.trim()).append('\n')
+            }
+            if (noticeTitleHint.isNotBlank()) {
+                append("Notice context: ").append(noticeTitleHint.trim()).append('\n')
+            }
+            append("Convert into a high-detail 3:4 portrait poster prompt.")
+        }
+
+        val jsonString = generateJsonWithFallback(
+            systemInstruction = systemInstruction,
+            userPrompt = userPrompt,
+            schema = schema,
+            maxOutputTokens = 1024
+        )
+        val enhanced = JSONObject(jsonString).optString("enhancedPrompt").trim()
+        if (enhanced.isBlank()) {
+            throw IllegalStateException("Prompt enhancer returned an empty response. Please try again.")
+        }
+        Log.i(TAG, "AI poster prompt enhanced in memory.")
+        return enhanced
+    }
+
+    /**
      * Generates a visual notice poster strictly in RAM via Gemini native image generation.
-     * Uses GEMINI_API_KEY from BuildConfig with automatic fallback across image models.
+     * Supports user-selected image models with structured quota/rate-limit error parsing.
      */
     suspend fun generatePoster(
         prompt: String,
+        selectedModel: PosterImageModel = PosterImageModel.GEMINI_3_1_FLASH_IMAGE,
         noticeTitleHint: String = "",
         categoryHint: String = ""
     ): GeneratedPoster {
         if (!GeminiConfig.isConfigured()) {
-            throw IllegalStateException(
-                "GEMINI_API_KEY is not configured. Add it in the AI Studio Secrets panel and rebuild."
+            throw PosterGenerationException(
+                PosterErrorInfo(
+                    modelName = selectedModel.modelId,
+                    reason = "GEMINI_API_KEY is not configured. Add it in Secrets and rebuild.",
+                    isQuotaOrRateLimit = false
+                )
             )
         }
         val cleanPrompt = prompt.trim()
@@ -509,7 +596,7 @@ class AiContentRepository {
 
         val enrichedPrompt = buildString {
             append("Design a polished, high-contrast, modern educational announcement poster suitable for sharing in a student Telegram group. ")
-            append("Use a clean vertical portrait layout, balanced whitespace, refined royal blue, cyan, and gold accents unless the prompt specifies another palette, and sharp readable typography. ")
+            append("Use a clean vertical 3:4 portrait layout, balanced whitespace, refined royal blue, cyan, and gold accents unless the prompt specifies another palette, and sharp readable typography. ")
             if (categoryHint.isNotBlank()) {
                 append("Announcement category: ${categoryHint.trim()}. ")
             }
@@ -533,40 +620,52 @@ class AiContentRepository {
             })
         }
 
-        val models = listOf(PRIMARY_IMAGE_MODEL, FALLBACK_IMAGE_MODEL)
-        var lastError: Exception? = null
+        val modelId = selectedModel.modelId
+        val fallbackSuggestion = selectedModel.fallbackCandidates().firstOrNull()
 
-        for ((idx, modelName) in models.withIndex()) {
-            try {
-                val poster = withTimeout(IMAGE_TIMEOUT_MS) {
-                    executeImageGenerationRequest(modelName, payload, cleanPrompt)
-                }
-                Log.i(TAG, "Ephemeral notice poster generated in memory via $modelName.")
-                return poster
-            } catch (e: TimeoutCancellationException) {
-                currentCoroutineContext().ensureActive()
-                lastError = IllegalStateException("AI poster generation timed out.")
-                if (idx < models.lastIndex) {
-                    Log.w(TAG, "Image model $modelName timed out; trying fallback.")
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: GeminiHttpException) {
-                lastError = e
-                val canFallback = e.statusCode in setOf(404, 429, 500, 503, 504)
-                if (!canFallback || idx == models.lastIndex) {
-                    throw e
-                }
-                Log.w(TAG, "Image model $modelName returned HTTP ${e.statusCode}; trying fallback.")
-            } catch (e: Exception) {
-                lastError = e
-                if (idx == models.lastIndex) {
-                    throw e
-                }
+        try {
+            val poster = withTimeout(IMAGE_TIMEOUT_MS) {
+                executeImageGenerationRequest(modelId, payload, cleanPrompt)
             }
+            Log.i(TAG, "Ephemeral notice poster generated in memory via $modelId.")
+            return poster
+        } catch (e: TimeoutCancellationException) {
+            currentCoroutineContext().ensureActive()
+            throw PosterGenerationException(
+                PosterErrorInfo(
+                    modelName = modelId,
+                    reason = "Image generation timed out. Try a shorter prompt or switch models.",
+                    isQuotaOrRateLimit = false,
+                    retryAfterSeconds = 5,
+                    retryUntilEpochMs = System.currentTimeMillis() + 5_000L,
+                    suggestedFallbackModel = fallbackSuggestion
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: GeminiHttpException) {
+            val info = parsePosterErrorInfo(
+                modelId = modelId,
+                httpStatus = e.statusCode,
+                rawBody = e.rawErrorBody,
+                fallbackMessage = e.message,
+                suggestedFallback = fallbackSuggestion
+            )
+            throw PosterGenerationException(info)
+        } catch (e: PosterGenerationException) {
+            throw e
+        } catch (e: Exception) {
+            val safeReason = GeminiConfig.redactSensitive(e.localizedMessage)
+                .ifBlank { "Unable to generate poster image. Please retry." }
+            throw PosterGenerationException(
+                PosterErrorInfo(
+                    modelName = modelId,
+                    reason = safeReason,
+                    isQuotaOrRateLimit = false,
+                    suggestedFallbackModel = fallbackSuggestion
+                )
+            )
         }
-
-        throw lastError ?: IllegalStateException("Unable to generate poster image. Please retry.")
     }
 
     private suspend fun executeImageGenerationRequest(
@@ -592,7 +691,7 @@ class AiContentRepository {
                 }
                 val safeMessage = GeminiConfig.redactSensitive(apiError)
                     .ifBlank { "AI poster generation failed with HTTP ${response.code}." }
-                throw GeminiHttpException(response.code, safeMessage)
+                throw GeminiHttpException(response.code, safeMessage, rawBody)
             }
 
             val json = JSONObject(rawBody)
@@ -621,7 +720,8 @@ class AiContentRepository {
                             return@withContext GeneratedPoster(
                                 imageBytes = bytes,
                                 mimeType = mimeType,
-                                prompt = originalPrompt
+                                prompt = originalPrompt,
+                                modelUsed = modelName
                             )
                         }
                     }
@@ -631,6 +731,101 @@ class AiContentRepository {
             throw IllegalStateException(
                 "No image was returned for that prompt. Try describing the visual poster scene more clearly."
             )
+        }
+    }
+
+    companion object {
+        const val MAX_QUIZ_QUESTIONS = 20
+
+        fun clampQuizCount(count: Int): Int = count.coerceIn(1, MAX_QUIZ_QUESTIONS)
+
+        private val RETRY_IN_SECONDS_REGEX = Regex(
+            """Please retry in\s+(?:(\d+)m\s*)?([0-9]+(?:\.[0-9]+)?)s""",
+            RegexOption.IGNORE_CASE
+        )
+        private val RETRY_DELAY_JSON_REGEX = Regex("""([0-9]+(?:\.[0-9]+)?)s""")
+
+        private val errorJsonAdapter by lazy {
+            com.squareup.moshi.Moshi.Builder().build()
+                .adapter(Map::class.java)
+        }
+
+        fun parsePosterErrorInfo(
+            modelId: String,
+            httpStatus: Int,
+            rawBody: String,
+            fallbackMessage: String = "",
+            suggestedFallback: PosterImageModel? = null,
+            nowEpochMs: Long = System.currentTimeMillis()
+        ): PosterErrorInfo {
+            var errorStatus = ""
+            var errorMessage = fallbackMessage
+            var jsonRetrySeconds: Int? = null
+
+            if (rawBody.isNotBlank()) {
+                try {
+                    val root = errorJsonAdapter.fromJson(rawBody)
+                    val errObj = root?.get("error") as? Map<*, *>
+                    if (errObj != null) {
+                        errorStatus = (errObj["status"] as? String).orEmpty()
+                        val msg = (errObj["message"] as? String).orEmpty()
+                        if (msg.isNotBlank()) errorMessage = msg
+                        val details = errObj["details"] as? List<*>
+                        if (details != null) {
+                            for (entry in details) {
+                                val item = entry as? Map<*, *> ?: continue
+                                val retryDelay = (item["retryDelay"] as? String).orEmpty()
+                                if (retryDelay.isNotBlank()) {
+                                    RETRY_DELAY_JSON_REGEX.find(retryDelay)?.let { m ->
+                                        jsonRetrySeconds = kotlin.math.ceil(m.groupValues[1].toDouble()).toInt()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    // Keep safe fallbackMessage instead of dumping raw body
+                }
+            }
+
+            val redactedMsg = GeminiConfig.redactSensitive(errorMessage)
+            val parsedRetrySeconds = parseRetryAfterSeconds(redactedMsg) ?: jsonRetrySeconds
+            val lower = redactedMsg.lowercase()
+            val isQuota = httpStatus == 429 ||
+                errorStatus.equals("RESOURCE_EXHAUSTED", ignoreCase = true) ||
+                "resource_exhausted" in lower ||
+                "quota" in lower ||
+                "rate limit" in lower
+
+            val humanReason = when {
+                isQuota && ("limit: 0" in lower || "free_tier" in lower || "free tier" in lower) ->
+                    "Free Tier image quota exhausted (limit: 0) for this model."
+                isQuota ->
+                    "Rate limit or quota reached for this image model. Wait briefly or try another model."
+                httpStatus == 404 ->
+                    "Selected image model is unavailable for this API key. Switch to a fallback model."
+                httpStatus in setOf(401, 403) ->
+                    "API key is unauthorized or missing image generation access."
+                else -> redactedMsg.lineSequence().firstOrNull()?.take(180)
+                    ?.ifBlank { "Image generation failed (HTTP $httpStatus)." }
+                    ?: "Image generation failed (HTTP $httpStatus)."
+            }
+
+            return PosterErrorInfo(
+                modelName = modelId,
+                reason = humanReason,
+                isQuotaOrRateLimit = isQuota,
+                retryAfterSeconds = parsedRetrySeconds,
+                retryUntilEpochMs = parsedRetrySeconds?.takeIf { it > 0 }?.let { nowEpochMs + it * 1000L },
+                suggestedFallbackModel = suggestedFallback
+            )
+        }
+
+        fun parseRetryAfterSeconds(text: String): Int? {
+            val match = RETRY_IN_SECONDS_REGEX.find(text) ?: return null
+            val minutes = match.groupValues[1].toIntOrNull() ?: 0
+            val seconds = match.groupValues[2].toDoubleOrNull() ?: 0.0
+            return (minutes * 60) + kotlin.math.ceil(seconds).toInt()
         }
     }
 }
