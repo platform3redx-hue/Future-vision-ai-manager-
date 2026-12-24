@@ -8,8 +8,10 @@ import com.example.data.TelegramMinimalMessage
 import com.example.data.TelegramRepository
 import com.example.model.McqItem
 import com.example.model.NoticeDraft
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -40,6 +42,83 @@ class PolicyAndWorkflowUnitTest {
         assertEquals("Administrator", TelegramRepository.formatMembershipStatus("administrator"))
         assertEquals("Member", TelegramRepository.formatMembershipStatus("member"))
         assertEquals("Owner / Creator", TelegramRepository.formatMembershipStatus("creator"))
+    }
+
+    @Test
+    fun telegramConfig_normalizesTokenAndBuildsValidAbsoluteUrls() {
+        val rawWithBotPrefixAndQuotes = "  \"bot123456789:AAH_testToken-1234567890\"  "
+        val normalized = TelegramConfig.normalizeBotToken(rawWithBotPrefixAndQuotes)
+        assertEquals("123456789:AAH_testToken-1234567890", normalized)
+        assertNull(TelegramConfig.botTokenValidationError(rawWithBotPrefixAndQuotes))
+
+        val getMeUrl = TelegramConfig.buildEndpointUrl("getMe", rawWithBotPrefixAndQuotes)
+        assertEquals("https://api.telegram.org/bot123456789:AAH_testToken-1234567890/getMe", getMeUrl)
+        assertFalse(getMeUrl.contains("botbot"))
+        assertFalse(getMeUrl.contains("REDACTED"))
+        // Verify OkHttp parses the absolute URL cleanly without RFC 3986 relative-scheme error
+        assertEquals("/bot123456789:AAH_testToken-1234567890/getMe", getMeUrl.toHttpUrl().encodedPath)
+
+        val sendMessageUrl = TelegramConfig.buildEndpointUrl("sendMessage", "123456789:AAH_testToken-1234567890")
+        assertEquals("https://api.telegram.org/bot123456789:AAH_testToken-1234567890/sendMessage", sendMessageUrl)
+    }
+
+    @Test(expected = IllegalStateException::class)
+    fun telegramConfig_rejectsRedactedTokenBeforeBuildingUrl() {
+        TelegramConfig.buildEndpointUrl("getMe", "[REDACTED_BOT_TOKEN]")
+    }
+
+    @Test
+    fun telegramConfig_validatesTokenFormatAndRejectsPlaceholders() {
+        assertFalse(TelegramConfig.isValidBotToken(""))
+        assertFalse(TelegramConfig.isValidBotToken("YOUR_TELEGRAM_BOT_TOKEN"))
+        assertFalse(TelegramConfig.isValidBotToken("[REDACTED_BOT_TOKEN]"))
+        assertFalse(TelegramConfig.isValidBotToken("bot[REDACTED_BOT_TOKEN]"))
+        assertFalse(TelegramConfig.isValidBotToken("not-a-valid-token"))
+        assertTrue(TelegramConfig.isValidBotToken("123456:ABCdef_123-xyz"))
+    }
+
+    @Test
+    fun telegramConfig_normalizesSupergroupChatIds() {
+        assertEquals("-1003710793935", TelegramConfig.normalizeAndValidateChatId("1003710793935").getOrThrow())
+        assertEquals("-1003710793935", TelegramConfig.normalizeAndValidateChatId("  -1003710793935  ").getOrThrow())
+        assertEquals("-123456789", TelegramConfig.normalizeAndValidateChatId("-123456789").getOrThrow())
+        assertEquals("@futurevision_11th", TelegramConfig.normalizeAndValidateChatId("@futurevision_11th").getOrThrow())
+        assertTrue(TelegramConfig.normalizeAndValidateChatId("").isFailure)
+        assertTrue(TelegramConfig.normalizeAndValidateChatId("YOUR_TELEGRAM_CHAT_ID").isFailure)
+        assertTrue(TelegramConfig.normalizeAndValidateChatId("3710793935").isFailure)
+        assertTrue(TelegramConfig.normalizeAndValidateChatId("bad chat id").isFailure)
+    }
+
+    @Test
+    fun telegramRepository_formatsHttpStatusAndDescriptionWithHintsAndRedaction() {
+        val migrated = TelegramRepository.formatTelegramError(
+            operation = "Notice publish",
+            httpStatus = 400,
+            telegramErrorCode = 400,
+            rawDescription = "Bad Request: group chat was upgraded to a supergroup chat",
+            migrateToChatId = -1003710793935L
+        )
+        assertTrue(migrated.contains("HTTP 400"))
+        assertTrue(migrated.contains("upgraded to a supergroup"))
+        assertTrue(migrated.contains("-1003710793935"))
+
+        val rateLimited = TelegramRepository.formatTelegramError(
+            operation = "Quiz poll publish",
+            httpStatus = 429,
+            telegramErrorCode = 429,
+            rawDescription = "Too Many Requests: retry after 12",
+            retryAfterSeconds = 12
+        )
+        assertTrue(rateLimited.contains("HTTP 429"))
+        assertTrue(rateLimited.contains("12s"))
+
+        val redacted = TelegramRepository.formatTelegramError(
+            operation = "Bot verification",
+            httpStatus = 401,
+            rawDescription = "Unauthorized calling https://api.telegram.org/bot123456:ABC-DEF_xyz/getMe"
+        )
+        assertFalse(redacted.contains("123456:ABC-DEF_xyz"))
+        assertTrue(redacted.contains("bot[REDACTED]"))
     }
 
     @Test

@@ -6,14 +6,21 @@ import retrofit2.Response
 import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.POST
-import retrofit2.http.Path
+import retrofit2.http.Url
 
 @JsonClass(generateAdapter = true)
 data class TelegramResponse<T>(
     @Json(name = "ok") val ok: Boolean = false,
     @Json(name = "result") val result: T? = null,
     @Json(name = "description") val description: String? = null,
-    @Json(name = "error_code") val errorCode: Int? = null
+    @Json(name = "error_code") val errorCode: Int? = null,
+    @Json(name = "parameters") val parameters: TelegramResponseParameters? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class TelegramResponseParameters(
+    @Json(name = "migrate_to_chat_id") val migrateToChatId: Long? = null,
+    @Json(name = "retry_after") val retryAfter: Int? = null
 )
 
 @JsonClass(generateAdapter = true)
@@ -116,40 +123,42 @@ data class InputPollOption(
 /**
  * Telegram Bot API service strictly restricted to read-only discovery/verification
  * and permanent publishing. Never defines deleteMessage, deleteMessages, editMessageText, or stopPoll.
+ * Uses absolute @Url parameters built via TelegramConfig.buildEndpointUrl() so OkHttp/Retrofit
+ * never misinterprets `bot<digits>:<token>` as a URI scheme.
  */
 interface TelegramApiService {
-    @GET("bot{token}/getMe")
+    @GET
     suspend fun getMe(
-        @Path(value = "token", encoded = true) token: String
+        @Url url: String
     ): Response<TelegramResponse<TelegramBotUser>>
 
-    @POST("bot{token}/getUpdates")
+    @POST
     suspend fun getUpdates(
-        @Path(value = "token", encoded = true) token: String,
+        @Url url: String,
         @Body request: GetUpdatesRequest
     ): Response<TelegramResponse<List<TelegramUpdate>>>
 
-    @POST("bot{token}/getChat")
+    @POST
     suspend fun getChat(
-        @Path(value = "token", encoded = true) token: String,
+        @Url url: String,
         @Body body: Map<String, String>
     ): Response<TelegramResponse<TelegramChatInfo>>
 
-    @POST("bot{token}/getChatMember")
+    @POST
     suspend fun getChatMember(
-        @Path(value = "token", encoded = true) token: String,
+        @Url url: String,
         @Body request: GetChatMemberRequest
     ): Response<TelegramResponse<TelegramChatMember>>
 
-    @POST("bot{token}/sendMessage")
+    @POST
     suspend fun sendMessage(
-        @Path(value = "token", encoded = true) token: String,
+        @Url url: String,
         @Body request: SendMessageRequest
     ): Response<TelegramResponse<TelegramMessageResult>>
 
-    @POST("bot{token}/sendPoll")
+    @POST
     suspend fun sendPoll(
-        @Path(value = "token", encoded = true) token: String,
+        @Url url: String,
         @Body request: SendQuizPollRequest
     ): Response<TelegramResponse<TelegramMessageResult>>
 }

@@ -305,6 +305,7 @@ fun WorkflowStepper(
 fun TelegramChannelCard(
     isGeminiKeyConfigured: Boolean,
     isBotTokenConfigured: Boolean,
+    botTokenValidationError: String? = null,
     targetChatId: String,
     savedGroupName: String,
     onTargetChatIdChange: (String) -> Unit,
@@ -362,12 +363,20 @@ fun TelegramChannelCard(
                     if (!isGeminiKeyConfigured) add("GEMINI_API_KEY")
                     if (!isBotTokenConfigured) add("TELEGRAM_BOT_TOKEN")
                 }.joinToString(" & ")
+                val bannerText = when {
+                    !isBotTokenConfigured && !botTokenValidationError.isNullOrBlank() && isGeminiKeyConfigured ->
+                        botTokenValidationError
+                    !isBotTokenConfigured && !botTokenValidationError.isNullOrBlank() ->
+                        "Configure $missingNames in Secrets, then rebuild. ($botTokenValidationError)"
+                    else ->
+                        "Configure $missingNames in the AI Studio Secrets panel, then rebuild the app."
+                }
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f)
                 ) {
                     Text(
-                        text = "Configure $missingNames in the AI Studio Secrets panel, then rebuild the app.",
+                        text = bannerText,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer,
                         modifier = Modifier.padding(10.dp)

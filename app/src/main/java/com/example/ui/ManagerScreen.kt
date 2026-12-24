@@ -112,6 +112,7 @@ fun ManagerScreen(
                         TelegramChannelCard(
                             isGeminiKeyConfigured = viewModel.isGeminiKeyConfigured,
                             isBotTokenConfigured = viewModel.isBotTokenConfigured,
+                            botTokenValidationError = viewModel.botTokenValidationError,
                             targetChatId = formState.targetChatIdInput,
                             savedGroupName = formState.savedGroupName,
                             onTargetChatIdChange = viewModel::updateTargetChatId,
@@ -159,6 +160,7 @@ fun ManagerScreen(
                     TelegramChannelCard(
                         isGeminiKeyConfigured = viewModel.isGeminiKeyConfigured,
                         isBotTokenConfigured = viewModel.isBotTokenConfigured,
+                        botTokenValidationError = viewModel.botTokenValidationError,
                         targetChatId = formState.targetChatIdInput,
                         savedGroupName = formState.savedGroupName,
                         onTargetChatIdChange = viewModel::updateTargetChatId,

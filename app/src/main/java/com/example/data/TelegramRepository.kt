@@ -4,6 +4,7 @@ import android.util.Log
 import com.example.model.McqItem
 import com.example.model.NoticeDraft
 import com.squareup.moshi.Moshi
+import com.squareup.moshi.Types
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -40,6 +41,10 @@ class TelegramRepository {
         .addLast(KotlinJsonAdapterFactory())
         .build()
 
+    private val errorResponseAdapter = moshi.adapter<TelegramResponse<Any>>(
+        Types.newParameterizedType(TelegramResponse::class.java, Any::class.java)
+    )
+
     /**
      * Explicitly configured with NO disk cache and NO HTTP body/URL logger
      * so bot tokens and educational message/quiz bodies are never cached or logged.
@@ -64,22 +69,21 @@ class TelegramRepository {
      */
     suspend fun discoverBotGroups(): Result<List<DiscoveredTelegramGroup>> =
         withContext(Dispatchers.IO) {
-            val token = TelegramConfig.botToken()
-            if (!TelegramConfig.isBotTokenConfigured()) {
-                return@withContext Result.failure(
-                    IllegalStateException(
-                        "TELEGRAM_BOT_TOKEN is not configured in AI Studio Secrets."
-                    )
-                )
+            val tokenError = TelegramConfig.botTokenValidationError()
+            if (tokenError != null) {
+                return@withContext Result.failure(IllegalStateException(tokenError))
             }
 
             try {
-                val meResp = api.getMe(token)
+                val meResp = api.getMe(TelegramConfig.buildEndpointUrl("getMe"))
                 val botUser = parseTelegramResponse(meResp, "Bot identification").getOrElse {
                     return@withContext Result.failure(it)
                 }
 
-                val updatesResp = api.getUpdates(token, GetUpdatesRequest(limit = 100, timeout = 0))
+                val updatesResp = api.getUpdates(
+                    url = TelegramConfig.buildEndpointUrl("getUpdates"),
+                    request = GetUpdatesRequest(limit = 100, timeout = 0)
+                )
                 val updates = parseTelegramResponse(updatesResp, "Group discovery").getOrElse {
                     return@withContext Result.failure(it)
                 }
@@ -108,12 +112,15 @@ class TelegramRepository {
                 }
 
                 val discoveredGroups = mutableListOf<DiscoveredTelegramGroup>()
+                val getChatMemberUrl = TelegramConfig.buildEndpointUrl("getChatMember")
+                val getChatUrl = TelegramConfig.buildEndpointUrl("getChat")
+
                 for ((chatIdLong, pair) in candidateChats) {
                     val (initialChat, fallbackStatus) = pair
                     val chatIdStr = chatIdLong.toString()
 
                     val memberResp = api.getChatMember(
-                        token = token,
+                        url = getChatMemberUrl,
                         request = GetChatMemberRequest(chatId = chatIdStr, userId = botUser.id)
                     )
                     val liveStatus = if (memberResp.isSuccessful && memberResp.body()?.ok == true) {
@@ -126,7 +133,7 @@ class TelegramRepository {
                         continue
                     }
 
-                    val chatResp = api.getChat(token, mapOf("chat_id" to chatIdStr))
+                    val chatResp = api.getChat(getChatUrl, mapOf("chat_id" to chatIdStr))
                     val liveChat = if (chatResp.isSuccessful && chatResp.body()?.ok == true) {
                         chatResp.body()?.result ?: initialChat
                     } else {
@@ -168,39 +175,34 @@ class TelegramRepository {
 
     /**
      * Verifies a specific Chat ID using Telegram getChat + getChatMember without sending messages.
+     * Automatically normalizes supergroup/channel IDs missing the leading minus (e.g. 100... -> -100...).
      */
     suspend fun verifyGroup(targetChatId: String): Result<TelegramChannelStatus> =
         withContext(Dispatchers.IO) {
-            val token = TelegramConfig.botToken()
-            if (!TelegramConfig.isBotTokenConfigured()) {
-                return@withContext Result.failure(
-                    IllegalStateException(
-                        "TELEGRAM_BOT_TOKEN is not configured in AI Studio Secrets."
-                    )
-                )
+            val tokenError = TelegramConfig.botTokenValidationError()
+            if (tokenError != null) {
+                return@withContext Result.failure(IllegalStateException(tokenError))
             }
-            val cleanChatId = targetChatId.trim()
-            if (cleanChatId.isBlank() || cleanChatId == "YOUR_TELEGRAM_CHAT_ID") {
-                return@withContext Result.failure(
-                    IllegalStateException(
-                        "Target Telegram Chat ID is missing. Discover a group or enter a Chat ID."
-                    )
-                )
+            val cleanChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+                return@withContext Result.failure(it)
             }
 
             try {
-                val meResp = api.getMe(token)
+                val meResp = api.getMe(TelegramConfig.buildEndpointUrl("getMe"))
                 val botUser = parseTelegramResponse(meResp, "Bot verification").getOrElse {
                     return@withContext Result.failure(it)
                 }
 
-                val chatResp = api.getChat(token, mapOf("chat_id" to cleanChatId))
+                val chatResp = api.getChat(
+                    url = TelegramConfig.buildEndpointUrl("getChat"),
+                    body = mapOf("chat_id" to cleanChatId)
+                )
                 val chatInfo = parseTelegramResponse(chatResp, "Group verification").getOrElse {
                     return@withContext Result.failure(it)
                 }
 
                 val memberResp = api.getChatMember(
-                    token = token,
+                    url = TelegramConfig.buildEndpointUrl("getChatMember"),
                     request = GetChatMemberRequest(
                         chatId = chatInfo.id.toString(),
                         userId = botUser.id
@@ -239,21 +241,12 @@ class TelegramRepository {
         targetChatId: String,
         notice: NoticeDraft
     ): Result<Long> = withContext(Dispatchers.IO) {
-        val token = TelegramConfig.botToken()
-        if (!TelegramConfig.isBotTokenConfigured()) {
-            return@withContext Result.failure(
-                IllegalStateException(
-                    "TELEGRAM_BOT_TOKEN is missing. Add it in the AI Studio Secrets panel and rebuild."
-                )
-            )
+        val tokenError = TelegramConfig.botTokenValidationError()
+        if (tokenError != null) {
+            return@withContext Result.failure(IllegalStateException(tokenError))
         }
-        val cleanChatId = targetChatId.trim()
-        if (cleanChatId.isBlank() || cleanChatId == "YOUR_TELEGRAM_CHAT_ID") {
-            return@withContext Result.failure(
-                IllegalStateException(
-                    "Target Telegram Chat ID is required before publishing."
-                )
-            )
+        val cleanChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+            return@withContext Result.failure(it)
         }
 
         val text = notice.toTelegramMessageText()
@@ -267,7 +260,7 @@ class TelegramRepository {
 
         try {
             val response = api.sendMessage(
-                token = token,
+                url = TelegramConfig.buildEndpointUrl("sendMessage"),
                 request = SendMessageRequest(
                     chatId = cleanChatId,
                     text = text,
@@ -296,21 +289,12 @@ class TelegramRepository {
         targetChatId: String,
         mcq: McqItem
     ): Result<Long> = withContext(Dispatchers.IO) {
-        val token = TelegramConfig.botToken()
-        if (!TelegramConfig.isBotTokenConfigured()) {
-            return@withContext Result.failure(
-                IllegalStateException(
-                    "TELEGRAM_BOT_TOKEN is missing. Add it in the AI Studio Secrets panel and rebuild."
-                )
-            )
+        val tokenError = TelegramConfig.botTokenValidationError()
+        if (tokenError != null) {
+            return@withContext Result.failure(IllegalStateException(tokenError))
         }
-        val cleanChatId = targetChatId.trim()
-        if (cleanChatId.isBlank() || cleanChatId == "YOUR_TELEGRAM_CHAT_ID") {
-            return@withContext Result.failure(
-                IllegalStateException(
-                    "Target Telegram Chat ID is required before publishing."
-                )
-            )
+        val cleanChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+            return@withContext Result.failure(it)
         }
 
         val cleanQuestion = mcq.question.trim()
@@ -340,7 +324,7 @@ class TelegramRepository {
 
         try {
             val response = api.sendPoll(
-                token = token,
+                url = TelegramConfig.buildEndpointUrl("sendPoll"),
                 request = SendQuizPollRequest(
                     chatId = cleanChatId,
                     question = cleanQuestion,
@@ -373,14 +357,21 @@ class TelegramRepository {
         response: Response<TelegramResponse<T>>,
         operation: String
     ): Result<T> {
+        val httpCode = response.code()
         if (response.isSuccessful) {
             val body = response.body()
             if (body != null && body.ok && body.result != null) {
                 return Result.success(body.result)
             }
-            val desc = TelegramConfig.redactSensitive(body?.description)
-                .ifBlank { "Telegram rejected $operation." }
-            return Result.failure(IllegalStateException(desc))
+            val message = formatTelegramError(
+                operation = operation,
+                httpStatus = httpCode,
+                telegramErrorCode = body?.errorCode,
+                rawDescription = body?.description,
+                migrateToChatId = body?.parameters?.migrateToChatId,
+                retryAfterSeconds = body?.parameters?.retryAfter
+            )
+            return Result.failure(IllegalStateException(message))
         }
 
         val errBody = try {
@@ -388,18 +379,24 @@ class TelegramRepository {
         } catch (_: Exception) {
             null
         }
-        val parsedDesc = if (!errBody.isNullOrBlank()) {
+        val parsedError = if (!errBody.isNullOrBlank()) {
             try {
-                org.json.JSONObject(errBody).optString("description")
+                errorResponseAdapter.fromJson(errBody)
             } catch (_: Exception) {
-                ""
+                null
             }
         } else {
-            ""
+            null
         }
-        val cleanMsg = TelegramConfig.redactSensitive(parsedDesc)
-            .ifBlank { "$operation failed with HTTP ${response.code()}." }
-        return Result.failure(IllegalStateException(cleanMsg))
+        val message = formatTelegramError(
+            operation = operation,
+            httpStatus = httpCode,
+            telegramErrorCode = parsedError?.errorCode,
+            rawDescription = parsedError?.description,
+            migrateToChatId = parsedError?.parameters?.migrateToChatId,
+            retryAfterSeconds = parsedError?.parameters?.retryAfter
+        )
+        return Result.failure(IllegalStateException(message))
     }
 
     companion object {
@@ -414,6 +411,38 @@ class TelegramRepository {
             "left" -> "Left"
             "kicked" -> "Removed"
             else -> rawStatus.replaceFirstChar { it.uppercase() }.ifBlank { "Member" }
+        }
+
+        fun formatTelegramError(
+            operation: String,
+            httpStatus: Int,
+            telegramErrorCode: Int? = null,
+            rawDescription: String? = null,
+            migrateToChatId: Long? = null,
+            retryAfterSeconds: Int? = null
+        ): String {
+            val safeDesc = TelegramConfig.redactSensitive(rawDescription).trim()
+            val statusLabel = if (telegramErrorCode != null && telegramErrorCode != httpStatus) {
+                "HTTP $httpStatus / Telegram $telegramErrorCode"
+            } else {
+                "HTTP $httpStatus"
+            }
+            val base = if (safeDesc.isNotBlank()) {
+                "$operation failed ($statusLabel): $safeDesc"
+            } else {
+                "$operation failed ($statusLabel)."
+            }
+            val hints = mutableListOf<String>()
+            if (migrateToChatId != null) {
+                hints.add("Use supergroup Chat ID $migrateToChatId.")
+            }
+            if (retryAfterSeconds != null && retryAfterSeconds > 0) {
+                hints.add("Rate limited — wait ${retryAfterSeconds}s before retrying.")
+            }
+            if (safeDesc.contains("chat not found", ignoreCase = true) && migrateToChatId == null) {
+                hints.add("Check that the bot is in the group and the Chat ID starts with -100.")
+            }
+            return if (hints.isEmpty()) base else "$base ${hints.joinToString(" ")}"
         }
     }
 }

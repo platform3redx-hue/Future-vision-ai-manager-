@@ -22,6 +22,7 @@ import com.example.model.QuizDraft
 import com.example.model.WorkflowStage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +31,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 private const val TAG = "ManagerViewModel"
+private const val POLL_PUBLISH_SPACING_MS = 1_200L
 
 data class ComposerFormState(
     val contentType: ContentType = ContentType.NOTICE,
@@ -91,6 +93,9 @@ class ManagerViewModel(
 
     val isBotTokenConfigured: Boolean
         get() = TelegramConfig.isBotTokenConfigured()
+
+    val botTokenValidationError: String?
+        get() = TelegramConfig.botTokenValidationError()
 
     val isGeminiKeyConfigured: Boolean
         get() = GeminiConfig.isConfigured()
@@ -177,10 +182,19 @@ class ManagerViewModel(
     }
 
     fun verifyTelegramGroup() {
-        val chatId = _formState.value.targetChatIdInput.trim()
+        val rawChatId = _formState.value.targetChatIdInput
+        val normalizedChatId = TelegramConfig.normalizeAndValidateChatId(rawChatId).getOrElse { err ->
+            _channelCheckState.value = ChannelCheckState.Failed(
+                err.localizedMessage ?: "Invalid Telegram Chat ID."
+            )
+            return
+        }
+        if (normalizedChatId != rawChatId.trim()) {
+            _formState.update { it.copy(targetChatIdInput = normalizedChatId) }
+        }
         viewModelScope.launch {
             _channelCheckState.value = ChannelCheckState.Checking
-            telegramRepository.verifyGroup(chatId)
+            telegramRepository.verifyGroup(normalizedChatId)
                 .onSuccess { status ->
                     val verifiedTitle = status.chatTitle.orEmpty()
                     _formState.update {
@@ -334,7 +348,17 @@ class ManagerViewModel(
             else -> return
         }
 
-        val chatId = _formState.value.targetChatIdInput.trim()
+        val rawChatId = _formState.value.targetChatIdInput
+        val chatId = TelegramConfig.normalizeAndValidateChatId(rawChatId).getOrElse { err ->
+            _workflowStage.value = WorkflowStage.PublishFailed(
+                draft = draftToPublish,
+                errorMessage = err.localizedMessage ?: "Invalid target Telegram Chat ID."
+            )
+            return
+        }
+        if (chatId != rawChatId.trim()) {
+            _formState.update { it.copy(targetChatIdInput = chatId) }
+        }
 
         viewModelScope.launch {
             when (draftToPublish) {
@@ -366,9 +390,14 @@ class ManagerViewModel(
                     val items = draftToPublish.draft.items
                     val alreadyPublished = draftToPublish.publishedItemIndices.toMutableSet()
                     var firstMessageId: Long? = null
+                    var sentInThisAttempt = 0
 
                     for (index in items.indices) {
                         if (index in alreadyPublished) continue
+
+                        if (sentInThisAttempt > 0) {
+                            delay(POLL_PUBLISH_SPACING_MS)
+                        }
 
                         _workflowStage.value = WorkflowStage.Publishing(
                             draft = draftToPublish.copy(publishedItemIndices = alreadyPublished.toSet()),
@@ -383,6 +412,7 @@ class ManagerViewModel(
                                 firstMessageId = msgId
                             }
                             alreadyPublished.add(index)
+                            sentInThisAttempt++
                         } else {
                             val err = result.exceptionOrNull()
                             _workflowStage.value = WorkflowStage.PublishFailed(
