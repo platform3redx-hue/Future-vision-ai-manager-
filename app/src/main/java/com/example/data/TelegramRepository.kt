@@ -133,7 +133,7 @@ class TelegramRepository {
                         continue
                     }
 
-                    val chatResp = api.getChat(getChatUrl, mapOf("chat_id" to chatIdStr))
+                    val chatResp = api.getChat(getChatUrl, GetChatRequest(chatId = chatIdStr))
                     val liveChat = if (chatResp.isSuccessful && chatResp.body()?.ok == true) {
                         chatResp.body()?.result ?: initialChat
                     } else {
@@ -195,9 +195,13 @@ class TelegramRepository {
 
                 val chatResp = api.getChat(
                     url = TelegramConfig.buildEndpointUrl("getChat"),
-                    body = mapOf("chat_id" to cleanChatId)
+                    request = GetChatRequest(chatId = cleanChatId)
                 )
-                val chatInfo = parseTelegramResponse(chatResp, "Group verification").getOrElse {
+                val chatInfo = parseTelegramResponse(
+                    response = chatResp,
+                    operation = "Group verification",
+                    botUsernameHint = botUser.username
+                ).getOrElse {
                     return@withContext Result.failure(it)
                 }
 
@@ -267,7 +271,11 @@ class TelegramRepository {
                     disableWebPagePreview = true
                 )
             )
-            val result = parseTelegramResponse(response, "Notice publish").getOrElse {
+            val result = parseTelegramResponse(
+                response = response,
+                operation = "Notice publish",
+                resolveBotUsernameOnAccessError = true
+            ).getOrElse {
                 return@withContext Result.failure(it)
             }
             Log.i(TAG, "Notice published permanently to Telegram (HTTP ${response.code()}).")
@@ -335,7 +343,11 @@ class TelegramRepository {
                     isAnonymous = true
                 )
             )
-            val result = parseTelegramResponse(response, "Quiz poll publish").getOrElse {
+            val result = parseTelegramResponse(
+                response = response,
+                operation = "Quiz poll publish",
+                resolveBotUsernameOnAccessError = true
+            ).getOrElse {
                 return@withContext Result.failure(it)
             }
             Log.i(TAG, "MCQ poll published permanently to Telegram (HTTP ${response.code()}).")
@@ -353,9 +365,24 @@ class TelegramRepository {
         }
     }
 
-    private fun <T> parseTelegramResponse(
+    private suspend fun fetchBotUsernameQuietly(): String? = try {
+        val resp = api.getMe(TelegramConfig.buildEndpointUrl("getMe"))
+        if (resp.isSuccessful && resp.body()?.ok == true) {
+            resp.body()?.result?.username?.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun <T> parseTelegramResponse(
         response: Response<TelegramResponse<T>>,
-        operation: String
+        operation: String,
+        botUsernameHint: String? = null,
+        resolveBotUsernameOnAccessError: Boolean = false
     ): Result<T> {
         val httpCode = response.code()
         if (response.isSuccessful) {
@@ -363,13 +390,20 @@ class TelegramRepository {
             if (body != null && body.ok && body.result != null) {
                 return Result.success(body.result)
             }
+            val desc = body?.description.orEmpty()
+            val resolvedBot = botUsernameHint ?: if (resolveBotUsernameOnAccessError && isAccessOrChatError(httpCode, desc)) {
+                fetchBotUsernameQuietly()
+            } else {
+                null
+            }
             val message = formatTelegramError(
                 operation = operation,
                 httpStatus = httpCode,
                 telegramErrorCode = body?.errorCode,
-                rawDescription = body?.description,
+                rawDescription = desc,
                 migrateToChatId = body?.parameters?.migrateToChatId,
-                retryAfterSeconds = body?.parameters?.retryAfter
+                retryAfterSeconds = body?.parameters?.retryAfter,
+                botUsername = resolvedBot
             )
             return Result.failure(IllegalStateException(message))
         }
@@ -388,13 +422,20 @@ class TelegramRepository {
         } else {
             null
         }
+        val desc = parsedError?.description.orEmpty()
+        val resolvedBot = botUsernameHint ?: if (resolveBotUsernameOnAccessError && isAccessOrChatError(httpCode, desc)) {
+            fetchBotUsernameQuietly()
+        } else {
+            null
+        }
         val message = formatTelegramError(
             operation = operation,
             httpStatus = httpCode,
             telegramErrorCode = parsedError?.errorCode,
-            rawDescription = parsedError?.description,
+            rawDescription = desc,
             migrateToChatId = parsedError?.parameters?.migrateToChatId,
-            retryAfterSeconds = parsedError?.parameters?.retryAfter
+            retryAfterSeconds = parsedError?.parameters?.retryAfter,
+            botUsername = resolvedBot
         )
         return Result.failure(IllegalStateException(message))
     }
@@ -402,6 +443,15 @@ class TelegramRepository {
     companion object {
         private val GROUP_CHAT_TYPES = setOf("group", "supergroup", "channel")
         private val ACTIVE_MEMBER_STATUSES = setOf("creator", "administrator", "member", "restricted")
+
+        private fun isAccessOrChatError(httpStatus: Int, description: String): Boolean {
+            if (httpStatus == 403) return true
+            val lower = description.lowercase()
+            return "chat not found" in lower ||
+                "not a member" in lower ||
+                "not enough rights" in lower ||
+                "kicked" in lower
+        }
 
         fun formatMembershipStatus(rawStatus: String): String = when (rawStatus.lowercase()) {
             "creator" -> "Owner / Creator"
@@ -419,7 +469,8 @@ class TelegramRepository {
             telegramErrorCode: Int? = null,
             rawDescription: String? = null,
             migrateToChatId: Long? = null,
-            retryAfterSeconds: Int? = null
+            retryAfterSeconds: Int? = null,
+            botUsername: String? = null
         ): String {
             val safeDesc = TelegramConfig.redactSensitive(rawDescription).trim()
             val statusLabel = if (telegramErrorCode != null && telegramErrorCode != httpStatus) {
@@ -432,6 +483,7 @@ class TelegramRepository {
             } else {
                 "$operation failed ($statusLabel)."
             }
+            val botHandle = botUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }?.let { "@$it" }
             val hints = mutableListOf<String>()
             if (migrateToChatId != null) {
                 hints.add("Use supergroup Chat ID $migrateToChatId.")
@@ -440,7 +492,17 @@ class TelegramRepository {
                 hints.add("Rate limited — wait ${retryAfterSeconds}s before retrying.")
             }
             if (safeDesc.contains("chat not found", ignoreCase = true) && migrateToChatId == null) {
-                hints.add("Check that the bot is in the group and the Chat ID starts with -100.")
+                if (botHandle != null) {
+                    hints.add(
+                        "Your token belongs to $botHandle. Add $botHandle as an Admin in the target group/channel, send one message there, then tap Discover Groups to pick the exact Chat ID."
+                    )
+                } else {
+                    hints.add(
+                        "Make sure this exact bot is added as an Admin in the group/channel, send one message there, then tap Discover Groups to pick the exact Chat ID."
+                    )
+                }
+            } else if (isAccessOrChatError(httpStatus, safeDesc) && botHandle != null) {
+                hints.add("Ensure $botHandle is an Admin with permission to post messages and polls in that group/channel.")
             }
             return if (hints.isEmpty()) base else "$base ${hints.joinToString(" ")}"
         }

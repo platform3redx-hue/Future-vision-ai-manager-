@@ -119,6 +119,26 @@ class PolicyAndWorkflowUnitTest {
         )
         assertFalse(redacted.contains("123456:ABC-DEF_xyz"))
         assertTrue(redacted.contains("bot[REDACTED]"))
+
+        val chatNotFound = TelegramRepository.formatTelegramError(
+            operation = "Group verification",
+            httpStatus = 400,
+            telegramErrorCode = 400,
+            rawDescription = "Bad Request: chat not found",
+            botUsername = "future_vision_bot"
+        )
+        assertTrue(chatNotFound.contains("@future_vision_bot"))
+        assertTrue(chatNotFound.contains("Discover Groups"))
+
+        val forbidden = TelegramRepository.formatTelegramError(
+            operation = "Quiz poll publish",
+            httpStatus = 403,
+            telegramErrorCode = 403,
+            rawDescription = "Forbidden: bot is not a member of the supergroup chat",
+            botUsername = "@future_vision_bot"
+        )
+        assertTrue(forbidden.contains("@future_vision_bot"))
+        assertFalse(forbidden.contains("@@future_vision_bot"))
     }
 
     @Test

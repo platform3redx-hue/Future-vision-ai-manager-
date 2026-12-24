@@ -83,6 +83,11 @@ data class GetUpdatesRequest(
 )
 
 @JsonClass(generateAdapter = true)
+data class GetChatRequest(
+    @Json(name = "chat_id") val chatId: String
+)
+
+@JsonClass(generateAdapter = true)
 data class GetChatMemberRequest(
     @Json(name = "chat_id") val chatId: String,
     @Json(name = "user_id") val userId: Long
@@ -141,7 +146,7 @@ interface TelegramApiService {
     @POST
     suspend fun getChat(
         @Url url: String,
-        @Body body: Map<String, String>
+        @Body request: GetChatRequest
     ): Response<TelegramResponse<TelegramChatInfo>>
 
     @POST
