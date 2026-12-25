@@ -493,4 +493,66 @@ class PolicyAndWorkflowUnitTest {
         assertEquals(20, com.example.data.AiContentRepository.clampQuizCount(20))
         assertEquals(20, com.example.data.AiContentRepository.clampQuizCount(25))
     }
+
+    @Test
+    fun voiceAssistant_parsesIstScheduleAndFormatsNumberWiseMcqs() {
+        assertEquals(
+            "Namaste Piyush sir, boliye abhi kya kar sakti hoon aapke liye?",
+            com.example.model.AssistantDefaults.GREETING_HINGLISH
+        )
+        assertEquals(
+            com.example.model.AssistantActionType.GENERATE_MCQ_QUIZ,
+            com.example.model.AssistantActionType.fromWire("generate_mcq_quiz")
+        )
+        assertEquals(
+            com.example.model.AssistantActionType.GENERAL_CHAT,
+            com.example.model.AssistantActionType.fromWire("unknown_action")
+        )
+
+        val numbered = com.example.model.AssistantDefaults.formatMcqItemsNumberWise(
+            listOf(
+                McqItem("SI unit of force?", listOf("Joule", "Newton"), 1, "Newton"),
+                McqItem("2. Powerhouse of cell?", listOf("Mitochondria", "Nucleus"), 0, "ATP"),
+                McqItem("3) Chemical symbol of Gold?", listOf("Ag", "Au"), 1, "Aurum")
+            )
+        )
+        assertEquals("1. SI unit of force?", numbered[0].question)
+        assertEquals("2. Powerhouse of cell?", numbered[1].question)
+        assertEquals("3. Chemical symbol of Gold?", numbered[2].question)
+
+        // Base time: 2026-12-25 10:00 IST (04:30 UTC)
+        val calBase = java.util.Calendar.getInstance(com.example.model.AssistantDefaults.IST_TIME_ZONE).apply {
+            set(2026, java.util.Calendar.DECEMBER, 25, 10, 0, 0)
+            set(java.util.Calendar.MILLISECOND, 0)
+        }
+        val sixPmIntent = com.example.model.AssistantParsedIntent(
+            action = com.example.model.AssistantActionType.GENERATE_MCQ_QUIZ,
+            shouldSchedule = true,
+            scheduledHour24 = 18,
+            scheduledMinute = 0,
+            dayOffset = 0
+        )
+        val sixPmEpoch = com.example.model.AssistantDefaults.resolveIstScheduleEpochMs(
+            intent = sixPmIntent,
+            nowEpochMs = calBase.timeInMillis
+        )
+        assertEquals("6:00 PM", com.example.model.AssistantDefaults.formatIstShortTime(sixPmEpoch!!))
+        assertEquals("6", com.example.model.AssistantDefaults.formatIstSpeechTime(sixPmEpoch))
+
+        // If 9:00 AM is already past (now is 10:00 AM), it should roll to tomorrow 9:00 AM IST
+        val pastIntent = com.example.model.AssistantParsedIntent(
+            action = com.example.model.AssistantActionType.DRAFT_NOTICE,
+            shouldSchedule = true,
+            scheduledHour24 = 9,
+            scheduledMinute = 30,
+            dayOffset = 0
+        )
+        val rolledEpoch = com.example.model.AssistantDefaults.resolveIstScheduleEpochMs(
+            intent = pastIntent,
+            nowEpochMs = calBase.timeInMillis
+        )!!
+        assertTrue(rolledEpoch > calBase.timeInMillis)
+        assertEquals("9:30 AM", com.example.model.AssistantDefaults.formatIstShortTime(rolledEpoch))
+        assertEquals("9:30", com.example.model.AssistantDefaults.formatIstSpeechTime(rolledEpoch))
+    }
 }

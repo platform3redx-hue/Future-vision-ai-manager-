@@ -2,6 +2,11 @@ package com.example.data
 
 import android.util.Base64
 import android.util.Log
+import com.example.model.AssistantActionType
+import com.example.model.AssistantDefaults
+import com.example.model.AssistantParsedIntent
+import com.example.model.AttachedAssistantNote
+import com.example.model.AttachedNoteKind
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
@@ -510,6 +515,228 @@ class AiContentRepository {
             items = items,
             extractedConcepts = extractedConcepts
         )
+    }
+
+    /**
+     * Parses a Hindi/Hinglish or English voice/text command from the Female AI Voice Avatar
+     * into a structured app action, quantity/numbering preference, and IST schedule timestamp.
+     */
+    suspend fun parseAssistantIntent(
+        userCommand: String,
+        attachedNote: AttachedAssistantNote?,
+        hasSelectedGalleryMedia: Boolean,
+        nowEpochMs: Long = System.currentTimeMillis()
+    ): AssistantParsedIntent {
+        val cleanCmd = userCommand.trim()
+        if (cleanCmd.isBlank()) {
+            throw IllegalArgumentException("Please speak or type a command first.")
+        }
+
+        val istFormatter = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm (EEE)", java.util.Locale.US).apply {
+            timeZone = AssistantDefaults.IST_TIME_ZONE
+        }
+        val currentIstLabel = istFormatter.format(java.util.Date(nowEpochMs))
+
+        val systemInstruction = "You are the intelligent intent parser for Future Vision's polite female Indian AI assistant speaking Hinglish to Piyush sir. " +
+            "Analyze the user's Hindi/Hinglish/English command and context, and return strict JSON matching the schema. " +
+            "Supported actions: " +
+            "generate_mcq_quiz (create objective questions/MCQs/quiz polls from attached notes or topic), " +
+            "draft_notice (draft a notice/announcement), " +
+            "generate_poster (create an AI notice poster), " +
+            "send_gallery (prepare/schedule the already selected gallery photo/video), " +
+            "general_chat (conversational help or clarification). " +
+            "When the user says 'number wise' or asks for objective questions in order, set numberWise=true. " +
+            "When the user mentions a time like 'shaam 6 baje' (18:00), 'subah 9 baje' (09:00), 'kal 8 baje' (dayOffset=1, hour24=8), or 'abhi se 10 min baad', set shouldSchedule=true and fill scheduledHour24 (0-23), scheduledMinute (0-59), dayOffset (0=today, 1=tomorrow), and scheduledTimeIsoIst (YYYY-MM-DDTHH:mm in Asia/Kolkata IST). " +
+            "If the user does not specify a count for MCQs, default questionCount=5 (range 1..20). " +
+            "Provide a warm, short, respectful Hinglish spokenReply addressing 'Piyush sir'."
+
+        val schema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("action", JSONObject().apply {
+                    put("type", "STRING")
+                    put("enum", JSONArray(AssistantActionType.entries.map { it.wireValue }))
+                })
+                put("topic", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "Extracted subject, notice text, or poster description")
+                })
+                put("questionCount", JSONObject().apply {
+                    put("type", "INTEGER")
+                    put("description", "Number of MCQ questions requested (1..20)")
+                })
+                put("numberWise", JSONObject().apply {
+                    put("type", "BOOLEAN")
+                    put("description", "True when questions should be prefixed 1., 2., 3.")
+                })
+                put("shouldSchedule", JSONObject().apply {
+                    put("type", "BOOLEAN")
+                })
+                put("scheduledTimeIsoIst", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "ISO date-time YYYY-MM-DDTHH:mm in IST if scheduling")
+                })
+                put("scheduledHour24", JSONObject().apply {
+                    put("type", "INTEGER")
+                    put("description", "Hour in 24-hour IST format (0..23)")
+                })
+                put("scheduledMinute", JSONObject().apply {
+                    put("type", "INTEGER")
+                    put("description", "Minute (0..59)")
+                })
+                put("dayOffset", JSONObject().apply {
+                    put("type", "INTEGER")
+                    put("description", "0 for today, 1 for tomorrow")
+                })
+                put("spokenReply", JSONObject().apply {
+                    put("type", "STRING")
+                    put("description", "Short friendly Hinglish reply for TTS")
+                })
+            })
+            put("required", JSONArray(listOf("action", "spokenReply")))
+        }
+
+        val userPrompt = buildString {
+            append("Current local IST time: ").append(currentIstLabel).append('\n')
+            append("Attached notes: ")
+            if (attachedNote != null) {
+                append(attachedNote.kind.label).append(" (").append(attachedNote.displayName).append(")")
+            } else {
+                append("None")
+            }
+            append('\n')
+            append("Gallery media selected: ").append(if (hasSelectedGalleryMedia) "Yes" else "No").append('\n')
+            append("Command: ").append(cleanCmd)
+        }
+
+        val jsonString = generateJsonWithFallback(
+            systemInstruction = systemInstruction,
+            userPrompt = userPrompt,
+            schema = schema,
+            maxOutputTokens = 1024
+        )
+        val json = JSONObject(jsonString)
+        val action = AssistantActionType.fromWire(json.optString("action", "general_chat"))
+        val rawHour = if (json.has("scheduledHour24") && !json.isNull("scheduledHour24")) {
+            json.optInt("scheduledHour24").takeIf { it in 0..23 }
+        } else null
+        val rawMinute = if (json.has("scheduledMinute") && !json.isNull("scheduledMinute")) {
+            json.optInt("scheduledMinute").coerceIn(0, 59)
+        } else null
+        val iso = json.optString("scheduledTimeIsoIst", "").trim().takeIf { it.isNotBlank() }
+
+        return AssistantParsedIntent(
+            action = action,
+            topic = json.optString("topic", "").trim(),
+            questionCount = clampQuizCount(json.optInt("questionCount", 5)),
+            numberWise = json.optBoolean("numberWise", true),
+            shouldSchedule = json.optBoolean("shouldSchedule", false),
+            scheduledTimeIsoIst = iso,
+            scheduledHour24 = rawHour,
+            scheduledMinute = rawMinute,
+            dayOffset = json.optInt("dayOffset", 0).coerceIn(0, 30),
+            spokenReply = json.optString("spokenReply", "").trim()
+        )
+    }
+
+    /**
+     * Generates MCQ quiz questions from an attached Image, PDF, or Text note,
+     * with optional number-wise (`1.`, `2.`, `3.`) question formatting for Telegram polls.
+     */
+    suspend fun generateQuizFromNotes(
+        note: AttachedAssistantNote,
+        focusPrompt: String,
+        questionCount: Int,
+        numberWise: Boolean,
+        difficulty: QuizDifficulty = QuizDifficulty.INTERMEDIATE
+    ): QuizDraft {
+        val clampedCount = clampQuizCount(questionCount)
+        val rawDraft = when (note.kind) {
+            AttachedNoteKind.IMAGE -> {
+                val bytes = note.bytes
+                    ?: throw IllegalArgumentException("Attached image bytes are empty.")
+                generateQuizFromImage(
+                    sourceImage = QuizSourceImage(
+                        imageBytes = bytes,
+                        mimeType = note.mimeType,
+                        displayName = note.displayName
+                    ),
+                    optionalFocusPrompt = focusPrompt,
+                    difficulty = difficulty,
+                    questionCount = clampedCount
+                )
+            }
+
+            AttachedNoteKind.PDF -> {
+                val pdfBytes = note.bytes
+                    ?: throw IllegalArgumentException("Attached PDF bytes are empty.")
+                val instruction = "You are Future Vision AI Manager, an expert academic reader and MCQ designer for Telegram Quiz Polls. " +
+                    "Read all important text, definitions, formulas, and facts from the attached PDF notes. " +
+                    "Summarize key concepts in extractedConcepts (1-3 concise sentences). " +
+                    "Generate exactly $clampedCount distinct objective MCQ questions grounded in the PDF. " +
+                    "Every question MUST be strictly under 260 characters. " +
+                    "Every question MUST have exactly 4 answer options, each strictly under 90 characters. " +
+                    "Every explanation MUST be strictly under 180 characters. " +
+                    "Ensure exactly one option is unambiguously correct."
+                val prompt = buildString {
+                    append("Create exactly $clampedCount important objective MCQ question(s) from this PDF document.\n")
+                    append("Difficulty: ${difficulty.label}\n")
+                    if (focusPrompt.isNotBlank()) {
+                        append("Admin focus instructions: ${focusPrompt.trim()}\n")
+                    }
+                    append("Respect Telegram poll limits strictly.")
+                }
+                val isLargeBatch = clampedCount > 5
+                val tokenBudget = if (isLargeBatch) 16384 else 8192
+                val schema = buildQuizSchemaJson()
+                val jsonString = executePayloadsWithFallback(
+                    primaryPayload = buildMultimodalPayload(
+                        systemInstruction = instruction,
+                        userPrompt = prompt,
+                        imageBytes = pdfBytes,
+                        mimeType = "application/pdf",
+                        schema = schema,
+                        maxOutputTokens = tokenBudget,
+                        thinkingLevel = "LOW"
+                    ),
+                    fallbackPayload = buildMultimodalPayload(
+                        systemInstruction = instruction,
+                        userPrompt = prompt,
+                        imageBytes = pdfBytes,
+                        mimeType = "application/pdf",
+                        schema = schema,
+                        maxOutputTokens = tokenBudget,
+                        thinkingLevel = "MINIMAL"
+                    ),
+                    primaryTimeoutMs = if (isLargeBatch) 45_000L else PRIMARY_TIMEOUT_MS,
+                    fallbackTimeoutMs = if (isLargeBatch) 60_000L else FALLBACK_TIMEOUT_MS
+                )
+                parseQuizDraftJson(
+                    jsonString = jsonString,
+                    fallbackTitle = note.displayName.substringBeforeLast('.').take(50).ifBlank { "PDF Quiz" }
+                )
+            }
+
+            AttachedNoteKind.TEXT -> {
+                val combinedTopic = buildString {
+                    if (focusPrompt.isNotBlank()) {
+                        append("Focus: ").append(focusPrompt.trim()).append("\n\n")
+                    }
+                    append("Source Notes Content:\n")
+                    append(note.textContent.take(18_000))
+                }
+                generateQuiz(
+                    topic = combinedTopic,
+                    difficulty = difficulty,
+                    questionCount = clampedCount
+                )
+            }
+        }
+        return if (numberWise) {
+            rawDraft.copy(items = AssistantDefaults.formatMcqItemsNumberWise(rawDraft.items))
+        } else {
+            rawDraft
+        }
     }
 
     /**

@@ -1,14 +1,18 @@
 package com.example.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -61,6 +65,7 @@ import com.example.model.WorkflowStage
 import com.example.ui.components.AdminApprovalCard
 import com.example.ui.components.CheckDetailsSection
 import com.example.ui.components.ComposeStageCard
+import com.example.ui.components.FloatingVoiceAssistantOverlay
 import com.example.ui.components.GeneratingStageCard
 import com.example.ui.components.HeroHeaderCard
 import com.example.ui.components.PolicyModalSheet
@@ -103,6 +108,7 @@ fun ManagerScreen(
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val studioSettings by viewModel.studioSettings.collectAsStateWithLifecycle()
     val scheduledJobs by viewModel.scheduledJobs.collectAsStateWithLifecycle()
+    val assistantState by viewModel.assistantState.collectAsStateWithLifecycle()
 
     val hasCustomBotApiUrl = TelegramConfig.isCustomLocalBotApi(studioSettings.effectiveTelegramBaseUrl())
     val hasWebhookConfigured = studioSettings.schedulerWebhookUrl.isNotBlank()
@@ -112,6 +118,40 @@ fun ManagerScreen(
     val clipboardManager = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+
+    val recordAudioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            viewModel.toggleAssistantListening()
+        } else {
+            viewModel.onAssistantMicPermissionDenied()
+        }
+    }
+    val handleAssistantMicClick: () -> Unit = {
+        val hasPermission = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (hasPermission) {
+            viewModel.toggleAssistantListening()
+        } else {
+            recordAudioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    val assistantNotesPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            viewModel.attachAssistantNote(uri)
+        }
+    }
+    val launchAssistantNotesPicker: () -> Unit = {
+        assistantNotesPickerLauncher.launch(
+            arrayOf("image/*", "application/pdf", "text/*")
+        )
+    }
 
     LaunchedEffect(toastMessage) {
         val msg = toastMessage ?: return@LaunchedEffect
@@ -181,19 +221,22 @@ fun ManagerScreen(
     var showDiscardDialog by remember { mutableStateOf(false) }
 
     // Hardware/gesture back handling
-    BackHandler(enabled = activeTab == StudioTab.CHECK_DETAILS) {
+    BackHandler(enabled = assistantState.isPanelOpen) {
+        viewModel.closeAssistantPanel()
+    }
+    BackHandler(enabled = activeTab == StudioTab.CHECK_DETAILS && !assistantState.isPanelOpen) {
         viewModel.selectTab(StudioTab.BROADCAST)
     }
-    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.TemporaryPreview) {
+    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.TemporaryPreview && !assistantState.isPanelOpen) {
         showDiscardDialog = true
     }
-    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.AdminApproval) {
+    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.AdminApproval && !assistantState.isPanelOpen) {
         viewModel.backToPreview()
     }
-    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.PublishFailed) {
+    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.PublishFailed && !assistantState.isPanelOpen) {
         viewModel.backToPreview()
     }
-    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.PublishedAndCleared) {
+    BackHandler(enabled = activeTab == StudioTab.BROADCAST && workflowStage is WorkflowStage.PublishedAndCleared && !assistantState.isPanelOpen) {
         viewModel.startFreshAfterReceipt()
     }
 
@@ -210,11 +253,14 @@ fun ManagerScreen(
         contentWindowInsets = WindowInsets.safeDrawing,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
     ) { innerPadding ->
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .imePadding(),
+                .imePadding()
+        ) {
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
             val isWideLayout = maxWidth >= 720.dp
@@ -418,6 +464,20 @@ fun ManagerScreen(
                     Spacer(modifier = Modifier.height(16.dp))
                 }
             }
+        }
+
+        // Global Floating Female AI Voice Avatar Assistant across all tabs
+        FloatingVoiceAssistantOverlay(
+            state = assistantState,
+            onTogglePanel = viewModel::toggleAssistantPanel,
+            onClosePanel = viewModel::closeAssistantPanel,
+            onToggleVoice = viewModel::setAssistantVoiceEnabled,
+            onMicClick = handleAssistantMicClick,
+            onStopSpeakingClick = viewModel::stopAssistantSpeaking,
+            onAttachNotesClick = launchAssistantNotesPicker,
+            onRemoveAttachedNote = viewModel::removeAssistantNote,
+            onSubmitTextCommand = viewModel::submitAssistantCommand
+        )
         }
     }
 

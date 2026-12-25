@@ -6,6 +6,7 @@ import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AiContentRepository
+import com.example.data.AssistantNotesHelper
 import com.example.data.ConnectionSettingsStore
 import com.example.data.DiscoveredTelegramGroup
 import com.example.data.GalleryMediaHelper
@@ -19,6 +20,12 @@ import com.example.data.StudioSettingsStore
 import com.example.data.TelegramChannelStatus
 import com.example.data.TelegramConfig
 import com.example.data.TelegramRepository
+import com.example.data.VoiceAssistantEngine
+import com.example.model.AssistantActionType
+import com.example.model.AssistantDefaults
+import com.example.model.AssistantParsedIntent
+import com.example.model.AssistantUiState
+import com.example.model.AttachedAssistantNote
 import com.example.model.ContentType
 import com.example.model.EphemeralDraft
 import com.example.model.GalleryMediaDraft
@@ -44,6 +51,7 @@ import com.example.model.ScheduledMcqItemPayload
 import com.example.model.SelectedGalleryMedia
 import com.example.model.StudentLeaderboardRow
 import com.example.model.TOPIC_ALL_QUIZZES
+import com.example.model.VoiceAvatarState
 import com.example.model.WorkflowStage
 import android.util.Base64
 import kotlinx.coroutines.CancellationException
@@ -138,6 +146,67 @@ class ManagerViewModel(
 
     private var activePublishJob: Job? = null
     private val activeScheduledJobIds = mutableSetOf<String>()
+
+    private val _assistantState = MutableStateFlow(AssistantUiState())
+    val assistantState: StateFlow<AssistantUiState> = _assistantState.asStateFlow()
+
+    private val voiceAssistantEngine = VoiceAssistantEngine(
+        context = application.applicationContext,
+        onTtsReady = { localeLabel ->
+            _assistantState.update {
+                it.copy(isTtsReady = true, voiceLocaleUsed = localeLabel)
+            }
+            if (_assistantState.value.isVoiceEnabled && !_assistantState.value.hasGreetedThisSession) {
+                greetAssistantSession()
+            }
+        },
+        onSpeakingChanged = { isSpeaking ->
+            _assistantState.update { cur ->
+                val next = when {
+                    isSpeaking -> VoiceAvatarState.SPEAKING
+                    cur.isProcessingCommand -> VoiceAvatarState.THINKING
+                    cur.avatarState == VoiceAvatarState.SPEAKING -> VoiceAvatarState.IDLE
+                    else -> cur.avatarState
+                }
+                cur.copy(avatarState = next)
+            }
+        },
+        onListeningChanged = { isListening ->
+            _assistantState.update { cur ->
+                val next = when {
+                    isListening -> VoiceAvatarState.LISTENING
+                    cur.isProcessingCommand -> VoiceAvatarState.THINKING
+                    cur.avatarState == VoiceAvatarState.LISTENING -> VoiceAvatarState.IDLE
+                    else -> cur.avatarState
+                }
+                cur.copy(
+                    avatarState = next,
+                    partialTranscript = if (isListening) cur.partialTranscript else ""
+                )
+            }
+        },
+        onPartialTranscript = { partial ->
+            _assistantState.update { it.copy(partialTranscript = partial, errorMessage = null) }
+        },
+        onFinalTranscript = { finalText ->
+            _assistantState.update {
+                it.copy(
+                    userTranscript = finalText,
+                    partialTranscript = "",
+                    errorMessage = null
+                )
+            }
+            submitAssistantCommand(finalText)
+        },
+        onSpeechError = { message ->
+            _assistantState.update {
+                it.copy(
+                    errorMessage = message,
+                    avatarState = if (it.isProcessingCommand) VoiceAvatarState.THINKING else VoiceAvatarState.IDLE
+                )
+            }
+        }
+    )
 
     private val _formState = MutableStateFlow(ComposerFormState())
     val formState: StateFlow<ComposerFormState> = _formState.asStateFlow()
@@ -1531,5 +1600,438 @@ class ManagerViewModel(
     fun startFreshAfterReceipt() {
         _workflowStage.value = WorkflowStage.Compose
         _generationError.value = null
+    }
+
+    // ---- Floating Female AI Voice Avatar Assistant ----
+
+    fun toggleAssistantPanel() {
+        val nextOpen = !_assistantState.value.isPanelOpen
+        _assistantState.update {
+            it.copy(
+                isPanelOpen = nextOpen,
+                errorMessage = if (nextOpen) it.errorMessage else null
+            )
+        }
+        if (nextOpen && _assistantState.value.isVoiceEnabled && !_assistantState.value.hasGreetedThisSession) {
+            greetAssistantSession()
+        }
+        if (!nextOpen) {
+            voiceAssistantEngine.stopListening()
+        }
+    }
+
+    fun closeAssistantPanel() {
+        voiceAssistantEngine.stopListening()
+        _assistantState.update {
+            it.copy(
+                isPanelOpen = false,
+                partialTranscript = "",
+                avatarState = if (it.isProcessingCommand) VoiceAvatarState.THINKING else VoiceAvatarState.IDLE
+            )
+        }
+    }
+
+    fun setAssistantVoiceEnabled(enabled: Boolean) {
+        _assistantState.update {
+            it.copy(
+                isVoiceEnabled = enabled,
+                statusNotice = if (enabled) "Voice mode ON (hi-IN / en-IN)" else "Voice mode muted (text mode active)",
+                errorMessage = null
+            )
+        }
+        if (enabled) {
+            if (!_assistantState.value.hasGreetedThisSession) {
+                greetAssistantSession()
+            }
+        } else {
+            voiceAssistantEngine.stopSpeaking()
+            voiceAssistantEngine.stopListening()
+        }
+    }
+
+    private fun greetAssistantSession() {
+        val greeting = AssistantDefaults.GREETING_HINGLISH
+        _assistantState.update {
+            it.copy(
+                hasGreetedThisSession = true,
+                assistantReply = greeting,
+                errorMessage = null
+            )
+        }
+        if (_assistantState.value.isVoiceEnabled && _assistantState.value.isTtsReady) {
+            voiceAssistantEngine.speak(greeting)
+        }
+    }
+
+    fun onAssistantMicPermissionDenied() {
+        _assistantState.update {
+            it.copy(
+                errorMessage = "Microphone permission denied. Aap niche text box me command type kar sakte hain aur notes attach kar sakte hain.",
+                avatarState = VoiceAvatarState.IDLE
+            )
+        }
+    }
+
+    fun toggleAssistantListening() {
+        if (_assistantState.value.avatarState == VoiceAvatarState.LISTENING) {
+            voiceAssistantEngine.stopListening()
+            return
+        }
+        _assistantState.update {
+            it.copy(
+                errorMessage = null,
+                statusNotice = "Listening in Hindi / Hinglish…",
+                partialTranscript = ""
+            )
+        }
+        voiceAssistantEngine.startListening()
+    }
+
+    fun stopAssistantSpeaking() {
+        voiceAssistantEngine.stopSpeaking()
+    }
+
+    fun attachAssistantNote(uri: Uri) {
+        if (_assistantState.value.isLoadingNote) return
+        _assistantState.update { it.copy(isLoadingNote = true, errorMessage = null) }
+        viewModelScope.launch {
+            AssistantNotesHelper.loadNoteFromUri(getApplication(), uri)
+                .onSuccess { note ->
+                    _assistantState.update {
+                        it.copy(
+                            attachedNote = note,
+                            isLoadingNote = false,
+                            statusNotice = "${note.kind.label} attached: ${note.displayName}",
+                            errorMessage = null
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _assistantState.update {
+                        it.copy(
+                            isLoadingNote = false,
+                            errorMessage = err.localizedMessage ?: "Could not load notes file."
+                        )
+                    }
+                }
+        }
+    }
+
+    fun removeAssistantNote() {
+        _assistantState.update { it.copy(attachedNote = null, statusNotice = null) }
+    }
+
+    private fun speakAssistantReply(reply: String) {
+        _assistantState.update {
+            it.copy(assistantReply = reply)
+        }
+        if (_assistantState.value.isVoiceEnabled) {
+            voiceAssistantEngine.speak(reply)
+        }
+    }
+
+    fun submitAssistantCommand(rawCommand: String) {
+        val cleanCmd = rawCommand.trim()
+        if (cleanCmd.isBlank() || _assistantState.value.isProcessingCommand) return
+
+        val attachedNote = _assistantState.value.attachedNote
+        val hasGalleryMedia = _selectedGalleryMedia.value != null
+
+        _assistantState.update {
+            it.copy(
+                userTranscript = cleanCmd,
+                partialTranscript = "",
+                isProcessingCommand = true,
+                avatarState = VoiceAvatarState.THINKING,
+                errorMessage = null,
+                statusNotice = "Understanding command…"
+            )
+        }
+
+        viewModelScope.launch {
+            try {
+                val intent: AssistantParsedIntent = aiRepository.parseAssistantIntent(
+                    userCommand = cleanCmd,
+                    attachedNote = attachedNote,
+                    hasSelectedGalleryMedia = hasGalleryMedia
+                )
+                executeAssistantIntent(intent, cleanCmd, attachedNote)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val safeMsg = GeminiConfig.redactSensitive(e.localizedMessage)
+                    .ifBlank { "Unable to process your command right now. Check GEMINI_API_KEY and retry." }
+                _assistantState.update {
+                    it.copy(
+                        isProcessingCommand = false,
+                        avatarState = VoiceAvatarState.IDLE,
+                        errorMessage = safeMsg,
+                        statusNotice = null
+                    )
+                }
+                speakAssistantReply("Maaf kijiye Piyush sir, abhi command process nahi ho paya. Kripya dobara try kijiye.")
+            }
+        }
+    }
+
+    private suspend fun executeAssistantIntent(
+        intent: AssistantParsedIntent,
+        rawCommand: String,
+        attachedNote: AttachedAssistantNote?
+    ) {
+        val scheduleMs = AssistantDefaults.resolveIstScheduleEpochMs(intent)
+        val chatId = TelegramConfig.normalizeAndValidateChatId(_formState.value.targetChatIdInput)
+            .getOrNull()
+
+        when (intent.action) {
+            AssistantActionType.GENERATE_MCQ_QUIZ -> {
+                _assistantState.update { it.copy(statusNotice = "Generating objective questions…") }
+                val focus = intent.topic.ifBlank { rawCommand }
+                val rawQuiz = if (attachedNote != null) {
+                    aiRepository.generateQuizFromNotes(
+                        note = attachedNote,
+                        focusPrompt = focus,
+                        questionCount = intent.questionCount,
+                        numberWise = intent.numberWise,
+                        difficulty = _formState.value.quizDifficulty
+                    )
+                } else {
+                    val generated = aiRepository.generateQuiz(
+                        topic = focus,
+                        difficulty = _formState.value.quizDifficulty,
+                        questionCount = intent.questionCount
+                    )
+                    if (intent.numberWise) {
+                        generated.copy(items = AssistantDefaults.formatMcqItemsNumberWise(generated.items))
+                    } else {
+                        generated
+                    }
+                }
+
+                // Always switch to Broadcast Studio & load generated quiz into RAM preview
+                _activeTab.value = StudioTab.BROADCAST
+                _formState.update { it.copy(contentType = ContentType.MCQ_QUIZ) }
+                _workflowStage.value = WorkflowStage.TemporaryPreview(EphemeralDraft.Quiz(rawQuiz))
+
+                if (scheduleMs != null && chatId != null) {
+                    val payloads = rawQuiz.items.map {
+                        ScheduledMcqItemPayload(
+                            question = it.question,
+                            options = it.options,
+                            correctOptionIndex = it.correctOptionIndex,
+                            explanation = it.explanation
+                        )
+                    }
+                    enqueueAndNotify(
+                        ScheduledJobRecord(
+                            id = UUID.randomUUID().toString(),
+                            type = ScheduledJobType.MCQ_QUIZ,
+                            title = "${rawQuiz.topicTitle.take(40)} (${payloads.size} polls)",
+                            targetChatId = chatId,
+                            scheduledAtEpochMs = scheduleMs,
+                            autoSendSkipApproval = true,
+                            quizTopicTitle = rawQuiz.topicTitle.ifBlank { "Objective Quiz" },
+                            quizItems = payloads
+                        )
+                    )
+                    val timeLabel = AssistantDefaults.formatIstSpeechTime(scheduleMs)
+                    val shortClock = AssistantDefaults.formatIstShortTime(scheduleMs)
+                    val confirmReply =
+                        "Ji Piyush sir, maine ${rawQuiz.items.size} important objective questions number-wise set kar diye hain aur $timeLabel baje Telegram par schedule kar diya hai."
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Scheduled ${rawQuiz.items.size} numbered MCQs for $shortClock IST (Auto-send ON)",
+                            attachedNote = null
+                        )
+                    }
+                    speakAssistantReply(confirmReply)
+                } else {
+                    val reply = if (scheduleMs != null && chatId == null) {
+                        "Ji Piyush sir, maine ${rawQuiz.items.size} objective questions number-wise taiyar kar diye hain. Schedule karne ke liye kripya valid Telegram Chat ID set kijiye."
+                    } else {
+                        "Ji Piyush sir, maine ${rawQuiz.items.size} important objective questions number-wise preview me load kar diye hain."
+                    }
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Loaded ${rawQuiz.items.size} numbered MCQs into Preview",
+                            attachedNote = null
+                        )
+                    }
+                    speakAssistantReply(reply)
+                }
+            }
+
+            AssistantActionType.DRAFT_NOTICE -> {
+                _assistantState.update { it.copy(statusNotice = "Drafting notice…") }
+                val notice = aiRepository.generateNotice(
+                    topic = intent.topic.ifBlank { rawCommand },
+                    category = _formState.value.noticeCategory,
+                    audience = _formState.value.audience
+                )
+                _activeTab.value = StudioTab.BROADCAST
+                _formState.update { it.copy(contentType = ContentType.NOTICE) }
+                _workflowStage.value = WorkflowStage.TemporaryPreview(EphemeralDraft.Notice(notice))
+
+                if (scheduleMs != null && chatId != null) {
+                    enqueueAndNotify(
+                        ScheduledJobRecord(
+                            id = UUID.randomUUID().toString(),
+                            type = ScheduledJobType.NOTICE,
+                            title = notice.title,
+                            targetChatId = chatId,
+                            scheduledAtEpochMs = scheduleMs,
+                            autoSendSkipApproval = true,
+                            noticeTitle = notice.title,
+                            noticeCategory = notice.category,
+                            noticeAudience = notice.audience,
+                            noticeBody = notice.body,
+                            noticeActionNote = notice.actionNote
+                        )
+                    )
+                    val timeLabel = AssistantDefaults.formatIstSpeechTime(scheduleMs)
+                    val shortClock = AssistantDefaults.formatIstShortTime(scheduleMs)
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Notice scheduled for $shortClock IST (Auto-send ON)"
+                        )
+                    }
+                    speakAssistantReply(
+                        "Ji Piyush sir, maine notice taiyar karke $timeLabel baje Telegram par schedule kar diya hai."
+                    )
+                } else {
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Notice loaded into Preview"
+                        )
+                    }
+                    speakAssistantReply(
+                        intent.spokenReply.ifBlank { "Ji Piyush sir, notice preview me ready hai." }
+                    )
+                }
+            }
+
+            AssistantActionType.GENERATE_POSTER -> {
+                val posterPrompt = intent.topic.ifBlank { rawCommand }
+                _activeTab.value = StudioTab.BROADCAST
+                _formState.update {
+                    it.copy(
+                        contentType = ContentType.NOTICE,
+                        posterPrompt = posterPrompt
+                    )
+                }
+                _assistantState.update { it.copy(statusNotice = "Generating AI poster…") }
+                val s = _studioSettings.value
+                val poster = aiRepository.generatePoster(
+                    prompt = posterPrompt,
+                    selectedModel = _formState.value.selectedPosterModel,
+                    noticeTitleHint = posterPrompt.take(70),
+                    categoryHint = _formState.value.noticeCategory.label,
+                    extraGeminiKeys = s.extraGeminiKeys,
+                    enablePollinationsFallback = s.enablePollinationsFallback,
+                    huggingFaceToken = s.huggingFaceToken
+                )
+                _composerPoster.value = poster
+                studioSettingsStore.recordPosterGenerated(poster.providerLabel)
+                if (scheduleMs != null && chatId != null) {
+                    val encoded = encodePosterCompactly(poster)
+                    enqueueAndNotify(
+                        ScheduledJobRecord(
+                            id = UUID.randomUUID().toString(),
+                            type = ScheduledJobType.AI_POSTER,
+                            title = posterPrompt.take(45).ifBlank { "AI Poster" },
+                            targetChatId = chatId,
+                            scheduledAtEpochMs = scheduleMs,
+                            autoSendSkipApproval = true,
+                            posterBase64 = encoded.first,
+                            posterMimeType = encoded.second,
+                            posterCaption = posterPrompt.take(NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT)
+                        )
+                    )
+                    val timeLabel = AssistantDefaults.formatIstSpeechTime(scheduleMs)
+                    val shortClock = AssistantDefaults.formatIstShortTime(scheduleMs)
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Poster scheduled for $shortClock IST (${poster.providerLabel})"
+                        )
+                    }
+                    speakAssistantReply("Ji Piyush sir, AI poster bana kar $timeLabel baje Telegram par schedule kar diya hai.")
+                } else {
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Poster ready via ${poster.providerLabel}"
+                        )
+                    }
+                    speakAssistantReply("Ji Piyush sir, aapka AI poster taiyar hai.")
+                }
+            }
+
+            AssistantActionType.SEND_GALLERY -> {
+                _activeTab.value = StudioTab.BROADCAST
+                _formState.update { it.copy(contentType = ContentType.GALLERY_MEDIA) }
+                val media = _selectedGalleryMedia.value
+                if (media == null) {
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Switched to Gallery tab — pick a photo or video first."
+                        )
+                    }
+                    speakAssistantReply("Ji Piyush sir, Gallery tab open kar diya hai. Kripya photo ya video select kijiye.")
+                } else if (scheduleMs != null && chatId != null) {
+                    scheduleGalleryJob(scheduleMs, autoSendSkipApproval = true)
+                    val timeLabel = AssistantDefaults.formatIstSpeechTime(scheduleMs)
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Gallery media scheduled for ${AssistantDefaults.formatIstShortTime(scheduleMs)} IST"
+                        )
+                    }
+                    speakAssistantReply("Ji Piyush sir, selected gallery media $timeLabel baje Telegram par schedule kar diya hai.")
+                } else {
+                    proceedGalleryToPreview()
+                    _assistantState.update {
+                        it.copy(
+                            isProcessingCommand = false,
+                            avatarState = VoiceAvatarState.IDLE,
+                            statusNotice = "Gallery media opened in Preview."
+                        )
+                    }
+                    speakAssistantReply("Ji Piyush sir, selected media preview me open kar diya hai.")
+                }
+            }
+
+            AssistantActionType.GENERAL_CHAT -> {
+                val reply = intent.spokenReply.ifBlank {
+                    "Ji Piyush sir, aap notes attach karke bol sakte hain ya koi notice/quiz banane ko keh sakte hain."
+                }
+                _assistantState.update {
+                    it.copy(
+                        isProcessingCommand = false,
+                        avatarState = VoiceAvatarState.IDLE,
+                        statusNotice = null
+                    )
+                }
+                speakAssistantReply(reply)
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        voiceAssistantEngine.release()
     }
 }
