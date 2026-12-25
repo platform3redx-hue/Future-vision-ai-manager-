@@ -120,4 +120,73 @@ object GalleryMediaHelper {
             -1L
         }
     }
+
+    /**
+     * Compresses a large photo (> 10 MB, up to 100 MB) strictly in RAM to fit safely under
+     * Telegram sendPhoto's 10 MB limit without writing anything to disk.
+     */
+    suspend fun compressPhotoInMemory(
+        context: Context,
+        uri: Uri,
+        targetMaxBytes: Long = 9_500_000L,
+        maxDimensionPx: Int = 2048
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        try {
+            val resolver = context.contentResolver
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            resolver.openInputStream(uri)?.use { stream ->
+                android.graphics.BitmapFactory.decodeStream(stream, null, bounds)
+            }
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+                return@withContext Result.failure(
+                    IllegalStateException("Could not decode image dimensions for compression.")
+                )
+            }
+
+            var sampleSize = 1
+            while (bounds.outWidth / sampleSize > maxDimensionPx || bounds.outHeight / sampleSize > maxDimensionPx) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val bitmap = resolver.openInputStream(uri)?.use { stream ->
+                android.graphics.BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return@withContext Result.failure(
+                IllegalStateException("Failed to decode selected photo for auto-compression.")
+            )
+
+            try {
+                var currentQuality = 90
+                var outputBytes: ByteArray
+                while (true) {
+                    val baos = java.io.ByteArrayOutputStream()
+                    bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, currentQuality, baos)
+                    outputBytes = baos.toByteArray()
+                    if (outputBytes.size <= targetMaxBytes || currentQuality <= 35) {
+                        break
+                    }
+                    currentQuality -= 10
+                }
+                if (outputBytes.size > GalleryMediaKind.STANDARD_PHOTO_LIMIT_BYTES) {
+                    return@withContext Result.failure(
+                        IllegalStateException(
+                            "Photo is still ${SelectedGalleryMedia.formatFileSize(outputBytes.size.toLong())} after compression. Use 'Uncompressed (sendDocument)' instead."
+                        )
+                    )
+                }
+                Result.success(outputBytes)
+            } finally {
+                bitmap.recycle()
+            }
+        } catch (e: OutOfMemoryError) {
+            Result.failure(
+                IllegalStateException("Not enough RAM to auto-compress this photo. Use 'Uncompressed (sendDocument)' instead.")
+            )
+        } catch (e: Exception) {
+            Result.failure(
+                IllegalStateException(e.localizedMessage ?: "Failed to auto-compress photo.")
+            )
+        }
+    }
 }
+

@@ -38,6 +38,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ElevatedCard
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -65,6 +66,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.model.GalleryMediaDraft
 import com.example.model.GalleryMediaKind
+import com.example.model.GalleryPhotoSendMode
 import com.example.model.NoticeDraft
 import com.example.model.PosterErrorInfo
 import com.example.model.PosterImageModel
@@ -260,19 +262,25 @@ fun PosterQuotaWarningCard(
 
 /**
  * Gallery Media composer inside the "Gallery" tab.
- * Lets admins pick photos (<=10 MB) or videos (<=50 MB) via zero-permission PickVisualMedia,
- * preview them inline, compose a caption with emoji shortcuts, and proceed to approval.
+ * Lets admins pick photos (<=100 MB) or videos (<=300 MB) via zero-permission PickVisualMedia,
+ * preview them inline, choose compression/document routing for large photos, and schedule auto-upload.
  */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GalleryMediaComposeCard(
     media: SelectedGalleryMedia?,
     caption: String,
+    photoSendMode: GalleryPhotoSendMode = GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO,
+    hasCustomBotApiUrl: Boolean = false,
+    hasWebhookConfigured: Boolean = false,
     isLoadingMedia: Boolean,
     errorMessage: String?,
     onPickMediaClick: () -> Unit,
     onRemoveMediaClick: () -> Unit,
     onCaptionChange: (String) -> Unit,
+    onPhotoSendModeChange: (GalleryPhotoSendMode) -> Unit = {},
+    onOpenSettingsClick: () -> Unit = {},
+    onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
     onProceedToPreviewClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -306,15 +314,91 @@ fun GalleryMediaComposeCard(
                             style = MaterialTheme.typography.titleSmall
                         )
                         Text(
-                            text = "Photos: JPEG, PNG, WebP (max 10 MB) • Videos: MP4, MOV, WebM (max 50 MB)",
+                            text = "Photos: JPEG, PNG, WebP (max 100 MB) • Videos: MP4, MOV, WebM (max 300 MB)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
 
+                // Smart Telegram routing & limits banner
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = if (hasCustomBotApiUrl) {
+                        MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f)
+                    } else {
+                        MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = if (hasCustomBotApiUrl) {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (hasCustomBotApiUrl) {
+                                "Custom / Local Bot API active — large videos up to 300 MB enabled."
+                            } else {
+                                "Cloud api.telegram.org allows ~50 MB (10 MB sendPhoto). Photos >10 MB can auto-compress or send via sendDocument; videos >50 MB need a Local Bot API URL in Settings."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (hasCustomBotApiUrl) {
+                                MaterialTheme.colorScheme.onTertiaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSecondaryContainer
+                            },
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (!hasCustomBotApiUrl) {
+                            TextButton(
+                                onClick = onOpenSettingsClick,
+                                modifier = Modifier.testTag("gallery_open_settings_button")
+                            ) {
+                                Text("Settings", maxLines = 1)
+                            }
+                        }
+                    }
+                }
+
                 if (media != null) {
                     GalleryMediaPreviewContent(media = media)
+
+                    if (media.kind == GalleryMediaKind.PHOTO &&
+                        media.sizeBytes > GalleryMediaKind.STANDARD_PHOTO_LIMIT_BYTES
+                    ) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "Large Photo (>10 MB) Routing:",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                GalleryPhotoSendMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = photoSendMode == mode,
+                                        onClick = { onPhotoSendModeChange(mode) },
+                                        label = { Text(mode.label, maxLines = 1) },
+                                        modifier = Modifier.testTag("gallery_photo_mode_${mode.name.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Row(
@@ -468,13 +552,27 @@ fun GalleryMediaComposeCard(
                 }
             )
         }
+
+        if (onScheduleGallery != null) {
+            InlineScheduleControl(
+                sectionLabel = "Gallery Media",
+                canSchedule = media != null && !isLoadingMedia,
+                disabledHint = "Select a photo or video first to add it to the schedule queue.",
+                hasWebhookConfigured = hasWebhookConfigured,
+                onSchedule = onScheduleGallery
+            )
+        }
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun GalleryMediaPreviewEditor(
     draft: GalleryMediaDraft,
     onCaptionChange: (String) -> Unit,
+    onPhotoSendModeChange: (GalleryPhotoSendMode) -> Unit = {},
+    hasWebhookConfigured: Boolean = false,
+    onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     ElevatedCard(
@@ -507,6 +605,23 @@ fun GalleryMediaPreviewEditor(
 
             GalleryMediaPreviewContent(media = draft.media)
 
+            if (draft.media.kind == GalleryMediaKind.PHOTO &&
+                draft.media.sizeBytes > GalleryMediaKind.STANDARD_PHOTO_LIMIT_BYTES
+            ) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    GalleryPhotoSendMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = draft.photoSendMode == mode,
+                            onClick = { onPhotoSendModeChange(mode) },
+                            label = { Text(mode.label, maxLines = 1) }
+                        )
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = draft.caption,
                 onValueChange = onCaptionChange,
@@ -519,14 +634,29 @@ fun GalleryMediaPreviewEditor(
             )
 
             Text(
-                text = if (draft.media.kind == GalleryMediaKind.VIDEO) {
-                    "Will publish permanently via Telegram sendVideo with live upload progress."
-                } else {
-                    "Will publish permanently via Telegram sendPhoto with live upload progress."
+                text = when {
+                    draft.media.kind == GalleryMediaKind.VIDEO ->
+                        "Will publish permanently via Telegram sendVideo with live upload progress."
+                    draft.photoSendMode == GalleryPhotoSendMode.SEND_AS_DOCUMENT ->
+                        "Will publish uncompressed via Telegram sendDocument with live upload progress."
+                    draft.media.sizeBytes > GalleryMediaKind.STANDARD_PHOTO_LIMIT_BYTES ->
+                        "Will auto-compress in RAM to JPEG and publish via Telegram sendPhoto."
+                    else ->
+                        "Will publish permanently via Telegram sendPhoto with live upload progress."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.tertiary
             )
+
+            if (onScheduleGallery != null) {
+                InlineScheduleControl(
+                    sectionLabel = "Gallery Media",
+                    canSchedule = draft.caption.length <= NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT,
+                    disabledHint = "Shorten caption to under 1,024 chars before scheduling.",
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onSchedule = onScheduleGallery
+                )
+            }
         }
     }
 }

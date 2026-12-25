@@ -87,6 +87,7 @@ import com.example.R
 import com.example.model.ContentType
 import com.example.model.EphemeralDraft
 import com.example.model.GalleryMediaKind
+import com.example.model.GalleryPhotoSendMode
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
@@ -134,7 +135,16 @@ fun ComposeStageCard(
     onPickGalleryMediaClick: () -> Unit,
     onRemoveGalleryMediaClick: () -> Unit,
     onGalleryCaptionChange: (String) -> Unit,
+    onGalleryPhotoSendModeChange: (GalleryPhotoSendMode) -> Unit = {},
+    onOpenSettingsClick: () -> Unit = {},
     onProceedGalleryToPreviewClick: () -> Unit,
+    dailyPosterCount: Int = 0,
+    lastPosterProviderLabel: String = "",
+    hasCustomBotApiUrl: Boolean = false,
+    hasWebhookConfigured: Boolean = false,
+    onScheduleNotice: ((Long, Boolean) -> Unit)? = null,
+    onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
+    onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
     onGenerateClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -212,11 +222,17 @@ fun ComposeStageCard(
                 GalleryMediaComposeCard(
                     media = selectedGalleryMedia,
                     caption = form.galleryCaption,
+                    photoSendMode = form.galleryPhotoSendMode,
+                    hasCustomBotApiUrl = hasCustomBotApiUrl,
+                    hasWebhookConfigured = hasWebhookConfigured,
                     isLoadingMedia = isLoadingGalleryMedia,
                     errorMessage = galleryMediaError,
                     onPickMediaClick = onPickGalleryMediaClick,
                     onRemoveMediaClick = onRemoveGalleryMediaClick,
                     onCaptionChange = onGalleryCaptionChange,
+                    onPhotoSendModeChange = onGalleryPhotoSendModeChange,
+                    onOpenSettingsClick = onOpenSettingsClick,
+                    onScheduleGallery = onScheduleGallery,
                     onProceedToPreviewClick = onProceedGalleryToPreviewClick
                 )
             } else {
@@ -313,6 +329,10 @@ fun ComposeStageCard(
                     isGenerating = isGeneratingPoster,
                     isEnhancing = isEnhancingPoster,
                     errorInfo = posterErrorInfo,
+                    dailyPosterCount = dailyPosterCount,
+                    lastPosterProviderLabel = lastPosterProviderLabel,
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onSchedulePoster = onSchedulePoster,
                     onSelectModel = onSelectPosterModel,
                     onPromptChange = onPosterPromptChange,
                     onEnhancePromptClick = onEnhancePosterPromptClick,
@@ -322,6 +342,16 @@ fun ComposeStageCard(
                     onApprovePoster = onApprovePosterClick,
                     onRemovePoster = onRemovePosterClick
                 )
+
+                if (onScheduleNotice != null) {
+                    InlineScheduleControl(
+                        sectionLabel = "Notice",
+                        canSchedule = form.topicPrompt.isNotBlank(),
+                        disabledHint = "Enter notice text above or generate a draft first.",
+                        hasWebhookConfigured = hasWebhookConfigured,
+                        onSchedule = onScheduleNotice
+                    )
+                }
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Text(
@@ -503,6 +533,14 @@ fun TemporaryPreviewCard(
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
     onRemoveMcq: (Int) -> Unit,
     onUpdateGalleryCaption: (String) -> Unit,
+    onUpdateGalleryPhotoSendMode: (GalleryPhotoSendMode) -> Unit = {},
+    dailyPosterCount: Int = 0,
+    lastPosterProviderLabel: String = "",
+    hasWebhookConfigured: Boolean = false,
+    onScheduleNotice: ((Long, Boolean) -> Unit)? = null,
+    onScheduleQuiz: ((Long, Boolean) -> Unit)? = null,
+    onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
+    onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
     onRejectAndClear: () -> Unit,
     onProceedToApproval: () -> Unit,
     modifier: Modifier = Modifier
@@ -552,6 +590,11 @@ fun TemporaryPreviewCard(
                     isGeneratingPoster = isGeneratingPoster,
                     isEnhancingPoster = isEnhancingPoster,
                     posterErrorInfo = posterErrorInfo,
+                    dailyPosterCount = dailyPosterCount,
+                    lastPosterProviderLabel = lastPosterProviderLabel,
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onScheduleNotice = onScheduleNotice,
+                    onSchedulePoster = onSchedulePoster,
                     onSelectPosterModel = onSelectPosterModel,
                     onPosterPromptChange = onPosterPromptChange,
                     onEnhancePosterPrompt = onEnhancePosterPrompt,
@@ -569,6 +612,8 @@ fun TemporaryPreviewCard(
                     extractedConcepts = draft.draft.extractedConcepts,
                     items = draft.draft.items,
                     publishedIndices = draft.publishedItemIndices,
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onScheduleQuiz = onScheduleQuiz,
                     onUpdateMcq = onUpdateMcq,
                     onRemoveMcq = onRemoveMcq
                 )
@@ -576,7 +621,10 @@ fun TemporaryPreviewCard(
             is EphemeralDraft.GalleryMedia -> {
                 GalleryMediaPreviewEditor(
                     draft = draft.draft,
-                    onCaptionChange = onUpdateGalleryCaption
+                    onCaptionChange = onUpdateGalleryCaption,
+                    onPhotoSendModeChange = onUpdateGalleryPhotoSendMode,
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onScheduleGallery = onScheduleGallery
                 )
             }
         }
@@ -646,6 +694,11 @@ private fun NoticePreviewEditor(
     isGeneratingPoster: Boolean,
     isEnhancingPoster: Boolean,
     posterErrorInfo: PosterErrorInfo?,
+    dailyPosterCount: Int = 0,
+    lastPosterProviderLabel: String = "",
+    hasWebhookConfigured: Boolean = false,
+    onScheduleNotice: ((Long, Boolean) -> Unit)? = null,
+    onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
     onSelectPosterModel: (PosterImageModel) -> Unit,
     onPosterPromptChange: (String) -> Unit,
     onEnhancePosterPrompt: () -> Unit,
@@ -735,6 +788,10 @@ private fun NoticePreviewEditor(
                 isGenerating = isGeneratingPoster,
                 isEnhancing = isEnhancingPoster,
                 errorInfo = posterErrorInfo,
+                dailyPosterCount = dailyPosterCount,
+                lastPosterProviderLabel = lastPosterProviderLabel,
+                hasWebhookConfigured = hasWebhookConfigured,
+                onSchedulePoster = onSchedulePoster,
                 onSelectModel = onSelectPosterModel,
                 onPromptChange = onPosterPromptChange,
                 onEnhancePromptClick = onEnhancePosterPrompt,
@@ -744,6 +801,16 @@ private fun NoticePreviewEditor(
                 onApprovePoster = onApprovePoster,
                 onRemovePoster = onRemovePoster
             )
+
+            if (onScheduleNotice != null) {
+                InlineScheduleControl(
+                    sectionLabel = "Notice",
+                    canSchedule = notice.title.isNotBlank() && notice.body.isNotBlank() && !overLimit,
+                    disabledHint = "Ensure headline and body are filled within 4,096 characters.",
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onSchedule = onScheduleNotice
+                )
+            }
 
             HorizontalDivider()
 
@@ -795,6 +862,10 @@ fun PosterGeneratorPanel(
     isGenerating: Boolean,
     isEnhancing: Boolean,
     errorInfo: PosterErrorInfo?,
+    dailyPosterCount: Int = 0,
+    lastPosterProviderLabel: String = "",
+    hasWebhookConfigured: Boolean = false,
+    onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
     onSelectModel: (PosterImageModel) -> Unit,
     onPromptChange: (String) -> Unit,
     onEnhancePromptClick: () -> Unit,
@@ -833,9 +904,29 @@ fun PosterGeneratorPanel(
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
-                        text = "Creates a visual poster in RAM and sends it via Telegram sendPhoto.",
+                        text = "Multi-provider fallback chain • sends via Telegram sendPhoto.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (dailyPosterCount > 0 || lastPosterProviderLabel.isNotBlank()) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                    modifier = Modifier.testTag("poster_daily_counter_badge")
+                ) {
+                    Text(
+                        text = buildString {
+                            append("Today: $dailyPosterCount poster(s)")
+                            if (lastPosterProviderLabel.isNotBlank()) {
+                                append(" • Last: $lastPosterProviderLabel")
+                            }
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -1002,6 +1093,16 @@ fun PosterGeneratorPanel(
                     onApproveSendClick = onApprovePoster
                 )
             }
+
+            if (onSchedulePoster != null) {
+                InlineScheduleControl(
+                    sectionLabel = "AI Poster",
+                    canSchedule = poster != null,
+                    disabledHint = "Generate an AI poster first before adding it to the schedule queue.",
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onSchedule = onSchedulePoster
+                )
+            }
         }
     }
 }
@@ -1037,11 +1138,38 @@ fun PosterImagePreview(
                     .clip(RoundedCornerShape(14.dp))
                     .testTag("generated_poster_preview")
             )
-            Text(
-                text = "In RAM (${(poster.imageBytes.size / 1024).coerceAtLeast(1)} KB) • ${poster.modelUsed} • sendPhoto",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.tertiary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "In RAM (${(poster.imageBytes.size / 1024).coerceAtLeast(1)} KB) • ${poster.modelUsed}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.tertiary,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = if (poster.providerLabel.contains("Fallback", ignoreCase = true)) {
+                        MaterialTheme.colorScheme.secondaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.primaryContainer
+                    },
+                    modifier = Modifier.testTag("poster_provider_badge")
+                ) {
+                    Text(
+                        text = poster.providerLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (poster.providerLabel.contains("Fallback", ignoreCase = true)) {
+                            MaterialTheme.colorScheme.onSecondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        },
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
             if (onDownloadClick != null || onApproveSendClick != null) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1270,10 +1398,21 @@ private fun QuizPreviewEditor(
     extractedConcepts: String = "",
     items: List<McqItem>,
     publishedIndices: Set<Int>,
+    hasWebhookConfigured: Boolean = false,
+    onScheduleQuiz: ((Long, Boolean) -> Unit)? = null,
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
     onRemoveMcq: (Int) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (onScheduleQuiz != null) {
+            InlineScheduleControl(
+                sectionLabel = "MCQ Quiz",
+                canSchedule = items.isNotEmpty() && items.all { it.isTelegramValid },
+                disabledHint = "Ensure all quiz questions & options satisfy Telegram limits before scheduling.",
+                hasWebhookConfigured = hasWebhookConfigured,
+                onSchedule = onScheduleQuiz
+            )
+        }
         Surface(
             shape = MaterialTheme.shapes.small,
             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
@@ -1711,6 +1850,7 @@ fun PublishingStageCard(
     currentStep: Int,
     totalSteps: Int,
     uploadProgress: Float? = null,
+    onCancelUpload: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val percent = uploadProgress?.let { (it * 100f).roundToInt().coerceIn(0, 100) }
@@ -1746,6 +1886,26 @@ fun PublishingStageCard(
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            if (onCancelUpload != null) {
+                OutlinedButton(
+                    onClick = onCancelUpload,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.6f)),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("cancel_upload_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Abort / Cancel Upload")
+                }
+            }
         }
     }
 }
@@ -1943,6 +2103,7 @@ fun PublishedClearedCard(
                         "Broadcast Type",
                         when {
                             receipt.sentAsVideo -> "Gallery Video (sendVideo)"
+                            receipt.sentAsDocument -> "Gallery Photo (sendDocument)"
                             receipt.contentType == ContentType.GALLERY_MEDIA && receipt.sentAsPhoto -> "Gallery Photo (sendPhoto)"
                             receipt.sentAsPhoto -> "Notice Poster (sendPhoto)"
                             else -> receipt.contentType.label

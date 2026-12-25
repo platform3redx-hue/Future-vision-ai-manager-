@@ -13,6 +13,9 @@ import com.example.data.GeminiConfig
 import com.example.data.ImageCompressionHelper
 import com.example.data.PollResultsStore
 import com.example.data.PosterGenerationException
+import com.example.data.ScheduledJobsStore
+import com.example.data.StudioSettings
+import com.example.data.StudioSettingsStore
 import com.example.data.TelegramChannelStatus
 import com.example.data.TelegramConfig
 import com.example.data.TelegramRepository
@@ -20,6 +23,7 @@ import com.example.model.ContentType
 import com.example.model.EphemeralDraft
 import com.example.model.GalleryMediaDraft
 import com.example.model.GalleryMediaKind
+import com.example.model.GalleryPhotoSendMode
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
@@ -33,11 +37,17 @@ import com.example.model.PublishReceipt
 import com.example.model.QuizDifficulty
 import com.example.model.QuizDraft
 import com.example.model.QuizSourceImage
+import com.example.model.ScheduledJobRecord
+import com.example.model.ScheduledJobStatus
+import com.example.model.ScheduledJobType
+import com.example.model.ScheduledMcqItemPayload
 import com.example.model.SelectedGalleryMedia
 import com.example.model.StudentLeaderboardRow
 import com.example.model.TOPIC_ALL_QUIZZES
 import com.example.model.WorkflowStage
+import android.util.Base64
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,7 +55,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import java.util.UUID
 
 private const val TAG = "ManagerViewModel"
 private const val POLL_PUBLISH_SPACING_MS = 1_500L
@@ -65,7 +78,8 @@ data class ComposerFormState(
     val savedGroupName: String = "",
     val posterPrompt: String = "",
     val selectedPosterModel: PosterImageModel = PosterImageModel.GEMINI_3_1_FLASH_IMAGE,
-    val galleryCaption: String = ""
+    val galleryCaption: String = "",
+    val galleryPhotoSendMode: GalleryPhotoSendMode = GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO
 )
 
 sealed interface ChannelCheckState {
@@ -113,6 +127,17 @@ class ManagerViewModel(
     private val telegramRepository = TelegramRepository()
     private val connectionStore = ConnectionSettingsStore(application.applicationContext)
     private val pollResultsStore = PollResultsStore(application.applicationContext)
+    private val studioSettingsStore = StudioSettingsStore(application.applicationContext)
+    private val scheduledJobsStore = ScheduledJobsStore(application.applicationContext)
+
+    private val _studioSettings = MutableStateFlow(StudioSettings())
+    val studioSettings: StateFlow<StudioSettings> = _studioSettings.asStateFlow()
+
+    private val _scheduledJobs = MutableStateFlow<List<ScheduledJobRecord>>(emptyList())
+    val scheduledJobs: StateFlow<List<ScheduledJobRecord>> = _scheduledJobs.asStateFlow()
+
+    private var activePublishJob: Job? = null
+    private val activeScheduledJobIds = mutableSetOf<String>()
 
     private val _formState = MutableStateFlow(ComposerFormState())
     val formState: StateFlow<ComposerFormState> = _formState.asStateFlow()
@@ -220,6 +245,63 @@ class ManagerViewModel(
                         lastPollAnswerOffset = snap.lastPollAnswerOffset
                     )
                 }
+            }
+        }
+        viewModelScope.launch {
+            studioSettingsStore.settings.collect { settings ->
+                _studioSettings.value = settings
+                telegramRepository.updateBaseUrl(settings.effectiveTelegramBaseUrl())
+            }
+        }
+        viewModelScope.launch {
+            scheduledJobsStore.jobs.collect { jobs ->
+                _scheduledJobs.value = jobs
+            }
+        }
+        // In-app queue runner: checks due scheduled jobs every 5 seconds while app is open
+        viewModelScope.launch {
+            while (isActive) {
+                delay(5_000L)
+                processDueScheduledJobs()
+            }
+        }
+    }
+
+    fun addExtraGeminiKey(rawKey: String) {
+        viewModelScope.launch {
+            studioSettingsStore.addExtraGeminiKey(rawKey)
+                .onSuccess {
+                    _toastMessage.value = "Backup Gemini key added to rotation pool."
+                }
+                .onFailure { err ->
+                    _toastMessage.value = err.localizedMessage ?: "Invalid Gemini API key."
+                }
+        }
+    }
+
+    fun removeExtraGeminiKey(key: String) {
+        viewModelScope.launch {
+            studioSettingsStore.removeExtraGeminiKey(key)
+            _toastMessage.value = "Backup Gemini key removed."
+        }
+    }
+
+    fun saveProviderSettings(
+        enablePollinationsFallback: Boolean,
+        huggingFaceToken: String,
+        customTelegramBaseUrl: String,
+        schedulerWebhookUrl: String
+    ) {
+        viewModelScope.launch {
+            studioSettingsStore.saveProviderSettings(
+                enablePollinationsFallback = enablePollinationsFallback,
+                huggingFaceToken = huggingFaceToken,
+                customTelegramBaseUrl = customTelegramBaseUrl,
+                schedulerWebhookUrl = schedulerWebhookUrl
+            ).onSuccess {
+                _toastMessage.value = "Studio settings saved."
+            }.onFailure { err ->
+                _toastMessage.value = err.localizedMessage ?: "Could not save settings."
             }
         }
     }
@@ -505,14 +587,19 @@ class ManagerViewModel(
         _posterError.value = null
 
         viewModelScope.launch {
+            val s = _studioSettings.value
             try {
                 val poster = aiRepository.generatePoster(
                     prompt = currentPrompt,
                     selectedModel = activeModel,
                     noticeTitleHint = existingNotice?.title ?: _formState.value.topicPrompt.trim().take(80),
-                    categoryHint = existingNotice?.category ?: _formState.value.noticeCategory.label
+                    categoryHint = existingNotice?.category ?: _formState.value.noticeCategory.label,
+                    extraGeminiKeys = s.extraGeminiKeys,
+                    enablePollinationsFallback = s.enablePollinationsFallback,
+                    huggingFaceToken = s.huggingFaceToken
                 )
                 _composerPoster.value = poster
+                studioSettingsStore.recordPosterGenerated(poster.providerLabel)
 
                 // Also attach directly if user is currently editing a Notice draft in Preview
                 val liveStage = _workflowStage.value
@@ -526,7 +613,7 @@ class ManagerViewModel(
                         EphemeralDraft.Notice(liveNoticeDraft.draft.copy(poster = poster))
                     )
                 }
-                _toastMessage.value = "Poster ready in RAM via ${activeModel.displayName}."
+                _toastMessage.value = "Poster ready in RAM via ${poster.providerLabel} (${poster.modelUsed})."
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PosterGenerationException) {
@@ -537,7 +624,7 @@ class ManagerViewModel(
                 _posterError.value = PosterErrorInfo(
                     modelName = activeModel.modelId,
                     reason = GeminiConfig.redactSensitive(e.localizedMessage)
-                        .ifBlank { "Unable to generate poster. Check GEMINI_API_KEY and try again." },
+                        .ifBlank { "Unable to generate poster. Check GEMINI_API_KEY or fallback providers in Settings." },
                     suggestedFallbackModel = activeModel.fallbackCandidates().firstOrNull()
                 )
             } finally {
@@ -630,6 +717,19 @@ class ManagerViewModel(
         )
     }
 
+    fun updateGalleryPhotoSendMode(mode: GalleryPhotoSendMode) {
+        _formState.update { it.copy(galleryPhotoSendMode = mode) }
+        val stage = _workflowStage.value
+        val currentDraft = when (stage) {
+            is WorkflowStage.TemporaryPreview -> stage.draft as? EphemeralDraft.GalleryMedia
+            is WorkflowStage.PublishFailed -> stage.draft as? EphemeralDraft.GalleryMedia
+            else -> null
+        } ?: return
+        _workflowStage.value = WorkflowStage.TemporaryPreview(
+            EphemeralDraft.GalleryMedia(currentDraft.draft.copy(photoSendMode = mode))
+        )
+    }
+
     fun proceedGalleryToPreview() {
         val media = _selectedGalleryMedia.value
         if (media == null) {
@@ -641,7 +741,8 @@ class ManagerViewModel(
             EphemeralDraft.GalleryMedia(
                 GalleryMediaDraft(
                     media = media,
-                    caption = _formState.value.galleryCaption
+                    caption = _formState.value.galleryCaption,
+                    photoSendMode = _formState.value.galleryPhotoSendMode
                 )
             )
         )
@@ -712,15 +813,20 @@ class ManagerViewModel(
                             audience = currentForm.audience
                         )
                         // Attach already-generated poster, or generate one if user supplied a poster prompt
+                        val s = _studioSettings.value
                         val attachedPoster = _composerPoster.value ?: if (currentForm.posterPrompt.isNotBlank()) {
                             try {
                                 val generated = aiRepository.generatePoster(
                                     prompt = currentForm.posterPrompt,
                                     selectedModel = currentForm.selectedPosterModel,
                                     noticeTitleHint = notice.title,
-                                    categoryHint = notice.category
+                                    categoryHint = notice.category,
+                                    extraGeminiKeys = s.extraGeminiKeys,
+                                    enablePollinationsFallback = s.enablePollinationsFallback,
+                                    huggingFaceToken = s.huggingFaceToken
                                 )
                                 _composerPoster.value = generated
+                                studioSettingsStore.recordPosterGenerated(generated.providerLabel)
                                 generated
                             } catch (e: CancellationException) {
                                 throw e
@@ -761,7 +867,13 @@ class ManagerViewModel(
                     ContentType.GALLERY_MEDIA -> {
                         val media = _selectedGalleryMedia.value
                             ?: throw IllegalStateException("Select a gallery photo or video first.")
-                        EphemeralDraft.GalleryMedia(GalleryMediaDraft(media, currentForm.galleryCaption))
+                        EphemeralDraft.GalleryMedia(
+                            GalleryMediaDraft(
+                                media = media,
+                                caption = currentForm.galleryCaption,
+                                photoSendMode = currentForm.galleryPhotoSendMode
+                            )
+                        )
                     }
                 }
                 _workflowStage.value = WorkflowStage.TemporaryPreview(draft)
@@ -883,7 +995,8 @@ class ManagerViewModel(
             _formState.update { it.copy(targetChatIdInput = chatId) }
         }
 
-        viewModelScope.launch {
+        activePublishJob?.cancel()
+        activePublishJob = viewModelScope.launch {
             when (draftToPublish) {
                 is EphemeralDraft.Notice -> {
                     _workflowStage.value = WorkflowStage.Publishing(
@@ -1004,6 +1117,7 @@ class ManagerViewModel(
                         targetChatId = chatId,
                         media = mediaDraft.media,
                         caption = mediaDraft.caption,
+                        photoSendMode = mediaDraft.photoSendMode,
                         onProgress = { progress ->
                             _workflowStage.value = WorkflowStage.Publishing(
                                 draft = draftToPublish,
@@ -1014,18 +1128,19 @@ class ManagerViewModel(
                         }
                     ).onSuccess { result ->
                         val isVideo = result.kind == GalleryMediaKind.VIDEO
-                        _toastMessage.value = if (isVideo) {
-                            "Video sent to Telegram!"
-                        } else {
-                            "Photo sent to Telegram!"
+                        _toastMessage.value = when {
+                            isVideo -> "Video sent to Telegram!"
+                            result.sentAsDocument -> "Photo sent uncompressed via sendDocument!"
+                            else -> "Photo sent to Telegram!"
                         }
                         clearAfterSuccessfulPublish(
                             PublishReceipt(
                                 contentType = ContentType.GALLERY_MEDIA,
                                 postedCount = 1,
                                 firstMessageId = result.messageId,
-                                sentAsPhoto = !isVideo,
-                                sentAsVideo = isVideo
+                                sentAsPhoto = !isVideo && !result.sentAsDocument,
+                                sentAsVideo = isVideo,
+                                sentAsDocument = result.sentAsDocument
                             )
                         )
                     }.onFailure { err ->
@@ -1038,6 +1153,364 @@ class ManagerViewModel(
                         )
                     }
                 }
+            }
+        }
+    }
+
+    fun cancelActiveUpload() {
+        val current = _workflowStage.value as? WorkflowStage.Publishing ?: return
+        activePublishJob?.cancel()
+        activePublishJob = null
+        _workflowStage.value = WorkflowStage.TemporaryPreview(current.draft)
+        _toastMessage.value = "Upload cancelled."
+    }
+
+    // ---- Per-Section Scheduled Auto-Upload Queue ----
+
+    private fun resolveNormalizedChatIdOrToast(): String? {
+        val raw = _formState.value.targetChatIdInput
+        return TelegramConfig.normalizeAndValidateChatId(raw).getOrElse { err ->
+            _toastMessage.value = err.localizedMessage ?: "Enter a valid Telegram Chat ID first."
+            null
+        }
+    }
+
+    fun scheduleNoticeJob(scheduledAtMs: Long, autoSendSkipApproval: Boolean) {
+        val chatId = resolveNormalizedChatIdOrToast() ?: return
+        val form = _formState.value
+        val previewNotice = when (val stage = _workflowStage.value) {
+            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            else -> null
+        }
+        val noticeTitle = previewNotice?.title?.ifBlank { null }
+            ?: form.topicPrompt.trim().take(80).ifBlank { "Scheduled Notice" }
+        val noticeBody = previewNotice?.body?.ifBlank { null } ?: form.topicPrompt.trim()
+        if (noticeBody.isBlank()) {
+            _toastMessage.value = "Enter notice text or generate a preview before scheduling."
+            return
+        }
+        val poster = previewNotice?.poster ?: _composerPoster.value
+        val encodedPoster = poster?.let { encodePosterCompactly(it) }
+        enqueueAndNotify(
+            ScheduledJobRecord(
+                id = UUID.randomUUID().toString(),
+                type = ScheduledJobType.NOTICE,
+                title = noticeTitle,
+                targetChatId = chatId,
+                scheduledAtEpochMs = scheduledAtMs,
+                autoSendSkipApproval = autoSendSkipApproval,
+                noticeTitle = noticeTitle,
+                noticeCategory = previewNotice?.category ?: form.noticeCategory.label,
+                noticeAudience = previewNotice?.audience ?: form.audience.trim(),
+                noticeBody = noticeBody,
+                noticeActionNote = previewNotice?.actionNote.orEmpty(),
+                posterBase64 = encodedPoster?.first,
+                posterMimeType = encodedPoster?.second ?: "image/jpeg"
+            )
+        )
+    }
+
+    fun scheduleQuizJob(scheduledAtMs: Long, autoSendSkipApproval: Boolean) {
+        val chatId = resolveNormalizedChatIdOrToast() ?: return
+        val quizDraft = when (val stage = _workflowStage.value) {
+            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.Quiz)?.draft
+            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.Quiz)?.draft
+            else -> null
+        }
+        if (quizDraft == null || quizDraft.items.isEmpty()) {
+            _toastMessage.value = "Generate an MCQ quiz preview first to schedule it."
+            return
+        }
+        val payloads = quizDraft.items.map {
+            ScheduledMcqItemPayload(
+                question = it.question,
+                options = it.options,
+                correctOptionIndex = it.correctOptionIndex,
+                explanation = it.explanation
+            )
+        }
+        enqueueAndNotify(
+            ScheduledJobRecord(
+                id = UUID.randomUUID().toString(),
+                type = ScheduledJobType.MCQ_QUIZ,
+                title = "${quizDraft.topicTitle.take(40)} (${payloads.size} polls)",
+                targetChatId = chatId,
+                scheduledAtEpochMs = scheduledAtMs,
+                autoSendSkipApproval = autoSendSkipApproval,
+                quizTopicTitle = quizDraft.topicTitle.ifBlank { "Scheduled Quiz" },
+                quizItems = payloads
+            )
+        )
+    }
+
+    fun schedulePosterJob(scheduledAtMs: Long, autoSendSkipApproval: Boolean) {
+        val chatId = resolveNormalizedChatIdOrToast() ?: return
+        val previewNotice = when (val stage = _workflowStage.value) {
+            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.Notice)?.draft
+            else -> null
+        }
+        val poster = previewNotice?.poster ?: _composerPoster.value
+        if (poster == null) {
+            _toastMessage.value = "Generate an AI poster first before scheduling it."
+            return
+        }
+        val encoded = encodePosterCompactly(poster)
+        val caption = previewNotice?.toTelegramPhotoCaption()?.first
+            ?: _formState.value.topicPrompt.trim().take(NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT)
+        enqueueAndNotify(
+            ScheduledJobRecord(
+                id = UUID.randomUUID().toString(),
+                type = ScheduledJobType.AI_POSTER,
+                title = previewNotice?.title?.take(45)?.ifBlank { "AI Poster" } ?: "AI Poster",
+                targetChatId = chatId,
+                scheduledAtEpochMs = scheduledAtMs,
+                autoSendSkipApproval = autoSendSkipApproval,
+                posterBase64 = encoded.first,
+                posterMimeType = encoded.second,
+                posterCaption = caption
+            )
+        )
+    }
+
+    fun scheduleGalleryJob(scheduledAtMs: Long, autoSendSkipApproval: Boolean) {
+        val chatId = resolveNormalizedChatIdOrToast() ?: return
+        val previewGallery = when (val stage = _workflowStage.value) {
+            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.GalleryMedia)?.draft
+            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.GalleryMedia)?.draft
+            else -> null
+        }
+        val media = previewGallery?.media ?: _selectedGalleryMedia.value
+        if (media == null) {
+            _toastMessage.value = "Select a gallery photo or video first before scheduling."
+            return
+        }
+        enqueueAndNotify(
+            ScheduledJobRecord(
+                id = UUID.randomUUID().toString(),
+                type = ScheduledJobType.GALLERY_MEDIA,
+                title = media.displayName,
+                targetChatId = chatId,
+                scheduledAtEpochMs = scheduledAtMs,
+                autoSendSkipApproval = autoSendSkipApproval,
+                galleryUriString = media.uriString,
+                galleryDisplayName = media.displayName,
+                galleryMimeType = media.mimeType,
+                gallerySizeBytes = media.sizeBytes,
+                galleryIsVideo = media.kind == GalleryMediaKind.VIDEO,
+                galleryCaption = previewGallery?.caption ?: _formState.value.galleryCaption,
+                gallerySendMode = (previewGallery?.photoSendMode ?: _formState.value.galleryPhotoSendMode).name
+            )
+        )
+    }
+
+    private fun encodePosterCompactly(poster: GeneratedPoster): Pair<String, String> {
+        val b64 = Base64.encodeToString(poster.imageBytes, Base64.NO_WRAP)
+        return b64 to poster.mimeType
+    }
+
+    private fun enqueueAndNotify(job: ScheduledJobRecord) {
+        viewModelScope.launch {
+            scheduledJobsStore.enqueueJob(job)
+            _toastMessage.value = "Added ${job.type.label} to Scheduled Queue."
+            val webhookUrl = _studioSettings.value.schedulerWebhookUrl
+            if (webhookUrl.isNotBlank()) {
+                val payload = JSONObject().apply {
+                    put("jobId", job.id)
+                    put("type", job.type.name)
+                    put("title", job.title)
+                    put("targetChatId", job.targetChatId)
+                    put("scheduledAtEpochMs", job.scheduledAtEpochMs)
+                    put("autoSendSkipApproval", job.autoSendSkipApproval)
+                }.toString()
+                telegramRepository.dispatchScheduledWebhook(webhookUrl, payload)
+                    .onSuccess {
+                        scheduledJobsStore.updateJob(job.id) { it.copy(webhookDispatched = true) }
+                    }
+                    .onFailure {
+                        Log.w(TAG, "Optional scheduler webhook dispatch failed.")
+                    }
+            }
+        }
+    }
+
+    private fun processDueScheduledJobs() {
+        val now = System.currentTimeMillis()
+        val due = _scheduledJobs.value.filter { job ->
+            job.status == ScheduledJobStatus.SCHEDULED &&
+                job.autoSendSkipApproval &&
+                job.scheduledAtEpochMs <= now &&
+                job.id !in activeScheduledJobIds
+        }
+        due.forEach { executeScheduledJob(it) }
+    }
+
+    fun sendScheduledJobNow(jobId: String) {
+        val job = _scheduledJobs.value.firstOrNull { it.id == jobId } ?: return
+        executeScheduledJob(job)
+    }
+
+    fun cancelScheduledJob(jobId: String) {
+        viewModelScope.launch {
+            scheduledJobsStore.updateJob(jobId) {
+                it.copy(status = ScheduledJobStatus.CANCELLED)
+            }
+            _toastMessage.value = "Scheduled job cancelled."
+        }
+    }
+
+    fun retryScheduledJob(jobId: String) {
+        val job = _scheduledJobs.value.firstOrNull { it.id == jobId } ?: return
+        executeScheduledJob(job.copy(status = ScheduledJobStatus.SCHEDULED, lastError = ""))
+    }
+
+    fun deleteScheduledJob(jobId: String) {
+        viewModelScope.launch {
+            scheduledJobsStore.deleteJob(jobId)
+        }
+    }
+
+    fun clearFinishedScheduledJobs() {
+        viewModelScope.launch {
+            scheduledJobsStore.clearFinished()
+        }
+    }
+
+    private fun executeScheduledJob(job: ScheduledJobRecord) {
+        if (!activeScheduledJobIds.add(job.id)) return
+        viewModelScope.launch {
+            try {
+                scheduledJobsStore.updateJob(job.id) {
+                    it.copy(status = ScheduledJobStatus.SENDING, lastError = "")
+                }
+                val result: Result<Long> = when (job.type) {
+                    ScheduledJobType.NOTICE -> {
+                        val draft = NoticeDraft(
+                            title = job.noticeTitle.ifBlank { job.title },
+                            category = job.noticeCategory.ifBlank { "Academic" },
+                            audience = job.noticeAudience,
+                            body = job.noticeBody,
+                            actionNote = job.noticeActionNote
+                        )
+                        val posterBytes = job.posterBase64?.takeIf { it.isNotBlank() }?.let {
+                            runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull()
+                        }
+                        if (posterBytes != null && posterBytes.isNotEmpty()) {
+                            telegramRepository.publishNoticePhoto(
+                                targetChatId = job.targetChatId,
+                                notice = draft,
+                                poster = GeneratedPoster(
+                                    imageBytes = posterBytes,
+                                    mimeType = job.posterMimeType
+                                )
+                            ).map { it.messageId }
+                        } else {
+                            telegramRepository.publishNotice(job.targetChatId, draft)
+                        }
+                    }
+
+                    ScheduledJobType.AI_POSTER -> {
+                        val posterBytes = job.posterBase64?.takeIf { it.isNotBlank() }?.let {
+                            runCatching { Base64.decode(it, Base64.NO_WRAP) }.getOrNull()
+                        }
+                        if (posterBytes == null || posterBytes.isEmpty()) {
+                            Result.failure(IllegalStateException("Scheduled poster data is missing."))
+                        } else {
+                            val stubNotice = NoticeDraft(
+                                title = job.title,
+                                category = "Notice",
+                                audience = "",
+                                body = job.posterCaption,
+                                actionNote = ""
+                            )
+                            telegramRepository.publishNoticePhoto(
+                                targetChatId = job.targetChatId,
+                                notice = stubNotice,
+                                poster = GeneratedPoster(
+                                    imageBytes = posterBytes,
+                                    mimeType = job.posterMimeType
+                                )
+                            ).map { it.messageId }
+                        }
+                    }
+
+                    ScheduledJobType.MCQ_QUIZ -> {
+                        var firstMsgId = 0L
+                        var failure: Throwable? = null
+                        job.quizItems.forEachIndexed { idx, payload ->
+                            if (failure != null) return@forEachIndexed
+                            if (idx > 0) delay(POLL_PUBLISH_SPACING_MS)
+                            val item = McqItem(
+                                question = payload.question,
+                                options = payload.options,
+                                correctOptionIndex = payload.correctOptionIndex,
+                                explanation = payload.explanation
+                            )
+                            telegramRepository.publishMcqPoll(job.targetChatId, item)
+                                .onSuccess { published ->
+                                    if (firstMsgId == 0L) firstMsgId = published.messageId
+                                    pollResultsStore.savePublishedPoll(
+                                        PublishedPollRecord(
+                                            pollId = published.pollId,
+                                            messageId = published.messageId,
+                                            topicName = job.quizTopicTitle.ifBlank { "Scheduled Quiz" },
+                                            questionText = item.question.trim(),
+                                            options = item.options.map { it.trim() },
+                                            correctOptionId = item.correctOptionIndex,
+                                            targetChatId = job.targetChatId,
+                                            publishedAtEpochMs = System.currentTimeMillis()
+                                        )
+                                    )
+                                }
+                                .onFailure { err -> failure = err }
+                        }
+                        if (failure != null) Result.failure(failure!!) else Result.success(firstMsgId)
+                    }
+
+                    ScheduledJobType.GALLERY_MEDIA -> {
+                        val sendMode = runCatching {
+                            GalleryPhotoSendMode.valueOf(job.gallerySendMode)
+                        }.getOrDefault(GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO)
+                        val media = SelectedGalleryMedia(
+                            uriString = job.galleryUriString,
+                            displayName = job.galleryDisplayName.ifBlank { "media" },
+                            mimeType = job.galleryMimeType.ifBlank { if (job.galleryIsVideo) "video/mp4" else "image/jpeg" },
+                            sizeBytes = job.gallerySizeBytes,
+                            kind = if (job.galleryIsVideo) GalleryMediaKind.VIDEO else GalleryMediaKind.PHOTO
+                        )
+                        telegramRepository.publishGalleryMedia(
+                            context = getApplication(),
+                            targetChatId = job.targetChatId,
+                            media = media,
+                            caption = job.galleryCaption,
+                            photoSendMode = sendMode,
+                            onProgress = {}
+                        ).map { it.messageId }
+                    }
+                }
+
+                result.onSuccess { msgId ->
+                    scheduledJobsStore.updateJob(job.id) {
+                        it.copy(
+                            status = ScheduledJobStatus.SENT,
+                            postedMessageId = msgId,
+                            lastError = ""
+                        )
+                    }
+                    _toastMessage.value = "Scheduled ${job.type.label} sent to Telegram!"
+                }.onFailure { err ->
+                    scheduledJobsStore.updateJob(job.id) {
+                        it.copy(
+                            status = ScheduledJobStatus.FAILED,
+                            lastError = TelegramConfig.redactSensitive(err.localizedMessage)
+                                .ifBlank { "Scheduled upload failed." }
+                        )
+                    }
+                    _toastMessage.value = "Scheduled ${job.type.label} failed — check queue."
+                }
+            } finally {
+                activeScheduledJobIds.remove(job.id)
             }
         }
     }

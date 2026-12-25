@@ -2,8 +2,10 @@ package com.example.data
 
 import com.example.BuildConfig
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
 object TelegramConfig {
-    private const val TELEGRAM_API_HOST = "https://api.telegram.org"
+    const val DEFAULT_API_HOST = "https://api.telegram.org"
     private const val TOKEN_PLACEHOLDER = "YOUR_TELEGRAM_BOT_TOKEN"
     private const val CHAT_ID_PLACEHOLDER = "YOUR_TELEGRAM_CHAT_ID"
 
@@ -68,24 +70,60 @@ object TelegramConfig {
     fun isBotTokenConfigured(): Boolean = isValidBotToken(BuildConfig.TELEGRAM_BOT_TOKEN)
 
     /**
-     * Builds an absolute Telegram Bot API URL cleanly (`https://api.telegram.org/bot<TOKEN>/<method>`).
+     * Validates an http/https URL cleanly using OkHttp's RFC 3986 parser.
+     */
+    fun validateHttpUrl(rawUrl: String, fieldLabel: String = "URL"): Result<String> {
+        val cleaned = rawUrl.replace(ZERO_WIDTH_REGEX, "").trim().trimEnd('/')
+        if (cleaned.isBlank()) {
+            return Result.failure(IllegalArgumentException("$fieldLabel cannot be empty."))
+        }
+        val parsed = cleaned.toHttpUrlOrNull()
+            ?: return Result.failure(
+                IllegalArgumentException("$fieldLabel is invalid. Use a valid http:// or https:// URL.")
+            )
+        if (parsed.scheme != "http" && parsed.scheme != "https") {
+            return Result.failure(
+                IllegalArgumentException("$fieldLabel must start with http:// or https://.")
+            )
+        }
+        return Result.success(cleaned)
+    }
+
+    /**
+     * Normalizes a Custom / Local Telegram Bot API Base URL (defaults to https://api.telegram.org).
+     */
+    fun normalizeBaseUrl(rawBaseUrl: String): Result<String> {
+        val trimmed = rawBaseUrl.replace(ZERO_WIDTH_REGEX, "").trim()
+        if (trimmed.isBlank()) return Result.success(DEFAULT_API_HOST)
+        return validateHttpUrl(trimmed, "Telegram Bot API Base URL")
+    }
+
+    fun isCustomLocalBotApi(baseUrl: String): Boolean {
+        val normalized = normalizeBaseUrl(baseUrl).getOrDefault(DEFAULT_API_HOST)
+        return !normalized.equals(DEFAULT_API_HOST, ignoreCase = true)
+    }
+
+    /**
+     * Builds an absolute Telegram Bot API URL cleanly (`<baseUrl>/bot<TOKEN>/<method>`).
      * Using an absolute URL prevents Retrofit/OkHttp RFC 3986 relative-path parsing from treating
      * `bot<digits>:` as a URI scheme and throwing "Malformed URL".
      */
     fun buildEndpointUrl(
         method: String,
-        rawToken: String = BuildConfig.TELEGRAM_BOT_TOKEN
+        rawToken: String = BuildConfig.TELEGRAM_BOT_TOKEN,
+        customBaseUrl: String = DEFAULT_API_HOST
     ): String {
         val validationError = botTokenValidationError(rawToken)
         if (validationError != null) {
             throw IllegalStateException(validationError)
         }
+        val baseHost = normalizeBaseUrl(customBaseUrl).getOrElse { throw it }
         val cleanMethod = method.trim().trimStart('/')
         require(SAFE_METHOD_REGEX.matches(cleanMethod)) {
             "Invalid Telegram API method name."
         }
         val realToken = normalizeBotToken(rawToken)
-        return "$TELEGRAM_API_HOST/bot$realToken/$cleanMethod"
+        return "$baseHost/bot$realToken/$cleanMethod"
     }
 
     fun defaultChatId(): String = BuildConfig.TELEGRAM_CHAT_ID

@@ -406,8 +406,10 @@ class PolicyAndWorkflowUnitTest {
 
     @Test
     fun galleryMediaLimitsAndFormatting_andPosterFallbacksWork() {
-        assertEquals(10L * 1024L * 1024L, com.example.model.GalleryMediaKind.PHOTO.maxBytes)
-        assertEquals(50L * 1024L * 1024L, com.example.model.GalleryMediaKind.VIDEO.maxBytes)
+        assertEquals(100L * 1024L * 1024L, com.example.model.GalleryMediaKind.PHOTO.maxBytes)
+        assertEquals(300L * 1024L * 1024L, com.example.model.GalleryMediaKind.VIDEO.maxBytes)
+        assertEquals(10L * 1024L * 1024L, com.example.model.GalleryMediaKind.STANDARD_PHOTO_LIMIT_BYTES)
+        assertEquals(50L * 1024L * 1024L, com.example.model.GalleryMediaKind.STANDARD_CLOUD_BOT_LIMIT_BYTES)
         assertEquals("Unknown size", com.example.model.SelectedGalleryMedia.formatFileSize(0L))
         assertEquals("512 KB", com.example.model.SelectedGalleryMedia.formatFileSize(512L * 1024L))
         assertEquals("2.5 MB", com.example.model.SelectedGalleryMedia.formatFileSize((2.5 * 1024 * 1024).toLong()))
@@ -416,6 +418,71 @@ class PolicyAndWorkflowUnitTest {
         assertFalse(fallbacks.contains(com.example.model.PosterImageModel.GEMINI_3_1_FLASH_IMAGE))
         assertTrue(fallbacks.contains(com.example.model.PosterImageModel.GEMINI_2_5_FLASH_IMAGE))
         assertTrue(fallbacks.contains(com.example.model.PosterImageModel.GEMINI_3_PRO_IMAGE))
+    }
+
+    @Test
+    fun telegramApiService_exposesSendDocumentAndStillBlocksDelete() {
+        val methodNames = TelegramApiService::class.java.declaredMethods.map { it.name.lowercase() }
+        assertTrue(methodNames.contains("senddocument"))
+        assertTrue(methodNames.contains("sendphoto"))
+        assertTrue(methodNames.contains("sendvideo"))
+        assertFalse(methodNames.any { "delete" in it || "edit" in it || "stoppoll" in it })
+    }
+
+    @Test
+    fun telegramConfig_normalizesCustomLocalBotApiBaseUrls() {
+        assertEquals(
+            TelegramConfig.DEFAULT_API_HOST,
+            TelegramConfig.normalizeBaseUrl("").getOrThrow()
+        )
+        assertEquals(
+            "http://192.168.1.10:8081",
+            TelegramConfig.normalizeBaseUrl("  http://192.168.1.10:8081/  ").getOrThrow()
+        )
+        assertTrue(TelegramConfig.normalizeBaseUrl("javascript:alert(1)").isFailure)
+        assertTrue(TelegramConfig.normalizeBaseUrl("not-a-url").isFailure)
+
+        assertFalse(TelegramConfig.isCustomLocalBotApi(TelegramConfig.DEFAULT_API_HOST))
+        assertTrue(TelegramConfig.isCustomLocalBotApi("http://192.168.1.10:8081"))
+
+        val customUrl = TelegramConfig.buildEndpointUrl(
+            method = "sendVideo",
+            rawToken = "123456:ABCdef_123-xyz",
+            customBaseUrl = "http://192.168.1.10:8081/"
+        )
+        assertEquals("http://192.168.1.10:8081/bot123456:ABCdef_123-xyz/sendVideo", customUrl)
+    }
+
+    @Test
+    fun studioSettings_masksKeysAndScheduledJobRoundTripsViaMoshi() {
+        assertEquals("", com.example.data.StudioSettingsStore.maskKey("   "))
+        assertEquals("••••", com.example.data.StudioSettingsStore.maskKey("123456"))
+        assertEquals("••••90ab", com.example.data.StudioSettingsStore.maskKey("AIzaSyTestKey1234567890ab"))
+
+        val moshi = com.squareup.moshi.Moshi.Builder()
+            .addLast(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory())
+            .build()
+        val adapter = moshi.adapter(com.example.model.ScheduledJobRecord::class.java)
+        val original = com.example.model.ScheduledJobRecord(
+            id = "job-1",
+            type = com.example.model.ScheduledJobType.MCQ_QUIZ,
+            title = "Physics Test",
+            targetChatId = "-1003710793935",
+            scheduledAtEpochMs = 1_700_000_000_000L,
+            autoSendSkipApproval = true,
+            status = com.example.model.ScheduledJobStatus.SCHEDULED,
+            quizTopicTitle = "Optics",
+            quizItems = listOf(
+                com.example.model.ScheduledMcqItemPayload(
+                    question = "Unit of lens power?",
+                    options = listOf("Dioptre", "Watt"),
+                    correctOptionIndex = 0,
+                    explanation = "P = 1/f in meters."
+                )
+            )
+        )
+        val decoded = adapter.fromJson(adapter.toJson(original))
+        assertEquals(original, decoded)
     }
 
     @Test

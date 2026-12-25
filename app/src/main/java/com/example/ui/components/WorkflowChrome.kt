@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.ButtonDefaults
@@ -81,6 +82,7 @@ import com.example.viewmodel.GroupDiscoveryState
 @Composable
 fun HeroHeaderCard(
     onOpenPolicySheet: () -> Unit,
+    onOpenSettingsSheet: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     ElevatedCard(
@@ -142,17 +144,31 @@ fun HeroHeaderCard(
                             color = Color(0xFFCBD5E1)
                         )
                     }
-                    IconButton(
-                        onClick = onOpenPolicySheet,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("policy_info_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Info,
-                            contentDescription = stringResource(R.string.cd_policy_info),
-                            tint = Color.White
-                        )
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = onOpenSettingsSheet,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("open_settings_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = "Open Studio Settings",
+                                tint = Color.White
+                            )
+                        }
+                        IconButton(
+                            onClick = onOpenPolicySheet,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("policy_info_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Info,
+                                contentDescription = stringResource(R.string.cd_policy_info),
+                                tint = Color.White
+                            )
+                        }
                     }
                 }
 
@@ -314,6 +330,7 @@ fun TelegramChannelCard(
     onDiscoverGroups: () -> Unit,
     onSelectGroup: (DiscoveredTelegramGroup) -> Unit,
     onVerifyGroup: () -> Unit,
+    isCustomBotApiActive: Boolean = false,
     enabled: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -356,6 +373,12 @@ fun TelegramChannelCard(
                     label = if (isBotTokenConfigured) "Bot Token Ready" else "Bot Token Missing",
                     configured = isBotTokenConfigured
                 )
+                if (isCustomBotApiActive) {
+                    SecretStatusPill(
+                        label = "Custom Bot API Active",
+                        configured = true
+                    )
+                }
             }
 
             if (!isGeminiKeyConfigured || !isBotTokenConfigured) {

@@ -213,4 +213,13 @@ interface TelegramApiService {
         @Part("caption") caption: RequestBody? = null,
         @Part("supports_streaming") supportsStreaming: RequestBody? = null
     ): Response<TelegramResponse<TelegramMessageResult>>
+
+    @Multipart
+    @POST
+    suspend fun sendDocument(
+        @Url url: String,
+        @Part("chat_id") chatId: RequestBody,
+        @Part document: MultipartBody.Part,
+        @Part("caption") caption: RequestBody? = null
+    ): Response<TelegramResponse<TelegramMessageResult>>
 }

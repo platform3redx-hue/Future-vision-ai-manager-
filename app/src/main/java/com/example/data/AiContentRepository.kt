@@ -526,12 +526,14 @@ class AiContentRepository {
             throw IllegalArgumentException("Enter a short idea in the AI Poster Prompt box first.")
         }
 
-        val systemInstruction = "You are a senior visual art director specializing in modern educational posters for Indian student communities (supporting English and Hinglish input). " +
-            "Rewrite the user's short idea into ONE crisp, detailed, ready-to-generate image prompt. " +
-            "Explicitly describe: (1) vertical 3:4 portrait layout and visual hierarchy, " +
-            "(2) clean typography zones with legible headline placement (never cluttered text), " +
-            "(3) cohesive color theme (default royal blue, cyan, and warm gold unless user requested others), " +
-            "(4) lighting, depth, academic icons/imagery, and polished modern studio aesthetic. " +
+        val systemInstruction = "You are a senior visual art director specializing in high-impact Indian coaching, school, and exam announcement posters (supporting English and Hinglish input). " +
+            "Rewrite the user's short idea into ONE crisp, detailed, ready-to-generate image prompt while strictly keeping the user's EXACT original topic, brand/class name, and intent intact. " +
+            "Explicitly specify: " +
+            "(1) vertical 3:4 portrait poster composition with generous safe margins on all sides so nothing clips in Telegram previews, " +
+            "(2) clean visual hierarchy with exact headline/subheadline/date/CTA text placement zones (short, exact, legible labels only), " +
+            "(3) cohesive high-contrast color theme (default royal blue, cyan, and warm gold unless user requested others), " +
+            "(4) polished coaching/exam branding feel with subtle academic icons, clean lighting, and balanced whitespace, " +
+            "(5) strict quality guardrails: no gibberish text, no misspelled words, no distorted letters, no cluttered overlays, and no watermarks. " +
             "Return JSON matching the schema with no markdown fences."
 
         val schema = JSONObject().apply {
@@ -539,21 +541,21 @@ class AiContentRepository {
             put("properties", JSONObject().apply {
                 put("enhancedPrompt", JSONObject().apply {
                     put("type", "STRING")
-                    put("description", "Single refined English poster generation prompt between 45 and 110 words")
+                    put("description", "Single refined English poster generation prompt between 60 and 130 words")
                 })
             })
             put("required", JSONArray(listOf("enhancedPrompt")))
         }
 
         val userPrompt = buildString {
-            append("Short idea: ").append(cleanIdea).append('\n')
+            append("Original topic/idea (keep intact): ").append(cleanIdea).append('\n')
             if (categoryHint.isNotBlank()) {
                 append("Category: ").append(categoryHint.trim()).append('\n')
             }
             if (noticeTitleHint.isNotBlank()) {
-                append("Notice context: ").append(noticeTitleHint.trim()).append('\n')
+                append("Notice/branding context: ").append(noticeTitleHint.trim()).append('\n')
             }
-            append("Convert into a high-detail 3:4 portrait poster prompt.")
+            append("Convert into a high-clarity 3:4 portrait educational poster prompt with safe margins, exact text placement, and zero gibberish or watermarks.")
         }
 
         val jsonString = generateJsonWithFallback(
@@ -571,27 +573,35 @@ class AiContentRepository {
     }
 
     /**
-     * Generates a visual notice poster strictly in RAM via Gemini native image generation.
-     * Supports user-selected image models with structured quota/rate-limit error parsing.
+     * Generates a visual notice poster strictly in RAM with automatic multi-provider fallback:
+     * 1. Rotates across all available Gemini API keys (primary BuildConfig key + optional key pool)
+     * 2. On quota/429/limit:0/404 exhaustion, falls back to Hugging Face Inference (if BYOK token configured)
+     * 3. Falls back to Pollinations Free (if enabled) so users can consistently generate 20+ images/day.
      */
     suspend fun generatePoster(
         prompt: String,
         selectedModel: PosterImageModel = PosterImageModel.GEMINI_3_1_FLASH_IMAGE,
         noticeTitleHint: String = "",
-        categoryHint: String = ""
+        categoryHint: String = "",
+        extraGeminiKeys: List<String> = emptyList(),
+        enablePollinationsFallback: Boolean = true,
+        huggingFaceToken: String = ""
     ): GeneratedPoster {
-        if (!GeminiConfig.isConfigured()) {
-            throw PosterGenerationException(
-                PosterErrorInfo(
-                    modelName = selectedModel.modelId,
-                    reason = "GEMINI_API_KEY is not configured. Add it in Secrets and rebuild.",
-                    isQuotaOrRateLimit = false
-                )
-            )
-        }
         val cleanPrompt = prompt.trim()
         if (cleanPrompt.isBlank()) {
             throw IllegalArgumentException("Please enter an AI Poster Prompt first.")
+        }
+
+        val keyPool = buildGeminiKeyPool(extraGeminiKeys)
+        val cleanHfToken = huggingFaceToken.trim()
+        if (keyPool.isEmpty() && cleanHfToken.isBlank() && !enablePollinationsFallback) {
+            throw PosterGenerationException(
+                PosterErrorInfo(
+                    modelName = selectedModel.modelId,
+                    reason = "No image provider available. Configure GEMINI_API_KEY or enable a free fallback provider in Settings.",
+                    isQuotaOrRateLimit = false
+                )
+            )
         }
 
         val enrichedPrompt = buildString {
@@ -622,48 +632,205 @@ class AiContentRepository {
 
         val modelId = selectedModel.modelId
         val fallbackSuggestion = selectedModel.fallbackCandidates().firstOrNull()
+        var lastGeminiError: PosterErrorInfo? = null
+        val sensitiveKeysToRedact = buildList {
+            addAll(keyPool)
+            if (cleanHfToken.isNotBlank()) add(cleanHfToken)
+        }
 
-        try {
-            val poster = withTimeout(IMAGE_TIMEOUT_MS) {
-                executeImageGenerationRequest(modelId, payload, cleanPrompt)
+        // 1. Round-robin rotation through all configured Gemini API keys
+        if (keyPool.isNotEmpty()) {
+            val startIdx = (nextGeminiKeyIndex.getAndIncrement() and Int.MAX_VALUE) % keyPool.size
+            for (offset in keyPool.indices) {
+                val activeKey = keyPool[(startIdx + offset) % keyPool.size]
+                try {
+                    val poster = withTimeout(IMAGE_TIMEOUT_MS) {
+                        executeImageGenerationRequest(
+                            modelName = modelId,
+                            payload = payload,
+                            originalPrompt = cleanPrompt,
+                            apiKeyOverride = activeKey
+                        )
+                    }
+                    Log.i(TAG, "Ephemeral notice poster generated in memory via $modelId (key slot #${offset + 1}).")
+                    return poster.copy(providerLabel = "Gemini")
+                } catch (e: TimeoutCancellationException) {
+                    currentCoroutineContext().ensureActive()
+                    lastGeminiError = PosterErrorInfo(
+                        modelName = modelId,
+                        reason = "Image generation timed out. Switching to fallback provider if available.",
+                        isQuotaOrRateLimit = false,
+                        retryAfterSeconds = 5,
+                        retryUntilEpochMs = System.currentTimeMillis() + 5_000L,
+                        suggestedFallbackModel = fallbackSuggestion
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: GeminiHttpException) {
+                    val info = parsePosterErrorInfo(
+                        modelId = modelId,
+                        httpStatus = e.statusCode,
+                        rawBody = e.rawErrorBody,
+                        fallbackMessage = redactAllKeys(e.message, sensitiveKeysToRedact),
+                        suggestedFallback = fallbackSuggestion
+                    )
+                    lastGeminiError = info
+                    val shouldRotateOrFallback = info.isQuotaOrRateLimit || e.statusCode in setOf(404, 429, 503, 504)
+                    if (!shouldRotateOrFallback) {
+                        break
+                    }
+                    Log.w(TAG, "Gemini key slot #${offset + 1} hit quota/error (${e.statusCode}); rotating or falling back.")
+                } catch (e: Exception) {
+                    lastGeminiError = PosterErrorInfo(
+                        modelName = modelId,
+                        reason = redactAllKeys(e.localizedMessage.orEmpty(), sensitiveKeysToRedact)
+                            .ifBlank { "Unable to generate poster image on Gemini." },
+                        isQuotaOrRateLimit = false,
+                        suggestedFallbackModel = fallbackSuggestion
+                    )
+                }
             }
-            Log.i(TAG, "Ephemeral notice poster generated in memory via $modelId.")
-            return poster
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            throw PosterGenerationException(
-                PosterErrorInfo(
-                    modelName = modelId,
-                    reason = "Image generation timed out. Try a shorter prompt or switch models.",
-                    isQuotaOrRateLimit = false,
-                    retryAfterSeconds = 5,
-                    retryUntilEpochMs = System.currentTimeMillis() + 5_000L,
-                    suggestedFallbackModel = fallbackSuggestion
-                )
+        }
+
+        // 2. Optional secondary BYOK provider: Hugging Face Inference API
+        if (cleanHfToken.isNotBlank()) {
+            try {
+                val hfPoster = withTimeout(IMAGE_TIMEOUT_MS) {
+                    executeHuggingFaceImageRequest(
+                        token = cleanHfToken,
+                        enrichedPrompt = enrichedPrompt,
+                        originalPrompt = cleanPrompt
+                    )
+                }
+                Log.i(TAG, "Poster generated via Hugging Face fallback provider.")
+                return hfPoster
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Hugging Face fallback failed: ${e.javaClass.simpleName}")
+            }
+        }
+
+        // 3. Free keyless fallback provider: Pollinations AI
+        if (enablePollinationsFallback) {
+            try {
+                val freePoster = withTimeout(IMAGE_TIMEOUT_MS) {
+                    executePollinationsImageRequest(
+                        enrichedPrompt = enrichedPrompt,
+                        originalPrompt = cleanPrompt
+                    )
+                }
+                Log.i(TAG, "Poster generated via Pollinations Free fallback provider.")
+                return freePoster
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Pollinations free fallback failed: ${e.javaClass.simpleName}")
+            }
+        }
+
+        throw PosterGenerationException(
+            lastGeminiError ?: PosterErrorInfo(
+                modelName = modelId,
+                reason = "All configured image providers failed. Wait briefly or add another key/provider in Settings.",
+                isQuotaOrRateLimit = true,
+                suggestedFallbackModel = fallbackSuggestion
             )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: GeminiHttpException) {
-            val info = parsePosterErrorInfo(
-                modelId = modelId,
-                httpStatus = e.statusCode,
-                rawBody = e.rawErrorBody,
-                fallbackMessage = e.message,
-                suggestedFallback = fallbackSuggestion
+        )
+    }
+
+    private fun buildGeminiKeyPool(extraKeys: List<String>): List<String> {
+        val pool = linkedSetOf<String>()
+        if (GeminiConfig.isConfigured()) {
+            pool.add(GeminiConfig.apiKey())
+        }
+        extraKeys.forEach { key ->
+            val trimmed = key.trim()
+            if (trimmed.length >= 20 && !trimmed.contains(" ")) {
+                pool.add(trimmed)
+            }
+        }
+        return pool.toList()
+    }
+
+    private fun redactAllKeys(raw: String, keys: List<String>): String {
+        var sanitized = GeminiConfig.redactSensitive(raw)
+        keys.forEach { key ->
+            if (key.isNotBlank()) {
+                sanitized = sanitized.replace(key, "[REDACTED_KEY]")
+            }
+        }
+        return sanitized
+    }
+
+    private suspend fun executeHuggingFaceImageRequest(
+        token: String,
+        enrichedPrompt: String,
+        originalPrompt: String
+    ): GeneratedPoster = withContext(Dispatchers.IO) {
+        val hfModel = "black-forest-labs/FLUX.1-schnell"
+        val bodyJson = JSONObject().put("inputs", enrichedPrompt).toString()
+        val request = Request.Builder()
+            .url("https://router.huggingface.co/hf-inference/models/$hfModel")
+            .header("Authorization", "Bearer $token")
+            .header("Accept", "image/jpeg")
+            .header("Content-Type", "application/json")
+            .post(bodyJson.toRequestBody(jsonMediaType))
+            .build()
+
+        okHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Hugging Face fallback returned HTTP ${response.code}.")
+            }
+            val bytes = response.body?.bytes() ?: ByteArray(0)
+            if (bytes.size < 256) {
+                throw IOException("Hugging Face returned an empty image.")
+            }
+            val mime = response.header("Content-Type")
+                ?.substringBefore(';')
+                ?.takeIf { it.startsWith("image/") }
+                ?: "image/jpeg"
+            GeneratedPoster(
+                imageBytes = bytes,
+                mimeType = mime,
+                prompt = originalPrompt,
+                modelUsed = hfModel,
+                providerLabel = "Fallback HF"
             )
-            throw PosterGenerationException(info)
-        } catch (e: PosterGenerationException) {
-            throw e
-        } catch (e: Exception) {
-            val safeReason = GeminiConfig.redactSensitive(e.localizedMessage)
-                .ifBlank { "Unable to generate poster image. Please retry." }
-            throw PosterGenerationException(
-                PosterErrorInfo(
-                    modelName = modelId,
-                    reason = safeReason,
-                    isQuotaOrRateLimit = false,
-                    suggestedFallbackModel = fallbackSuggestion
-                )
+        }
+    }
+
+    private suspend fun executePollinationsImageRequest(
+        enrichedPrompt: String,
+        originalPrompt: String
+    ): GeneratedPoster = withContext(Dispatchers.IO) {
+        val encoded = java.net.URLEncoder.encode(enrichedPrompt.take(480), "UTF-8")
+        val seed = (System.currentTimeMillis() % 999_999L).toInt()
+        val url = "https://image.pollinations.ai/prompt/$encoded?width=768&height=1024&nologo=true&seed=$seed"
+        val request = Request.Builder()
+            .url(url)
+            .header("Accept", "image/jpeg,image/png")
+            .get()
+            .build()
+
+        okHttpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) {
+                throw IOException("Pollinations free fallback returned HTTP ${response.code}.")
+            }
+            val bytes = response.body?.bytes() ?: ByteArray(0)
+            if (bytes.size < 256) {
+                throw IOException("Pollinations returned an empty image.")
+            }
+            val mime = response.header("Content-Type")
+                ?.substringBefore(';')
+                ?.takeIf { it.startsWith("image/") }
+                ?: "image/jpeg"
+            GeneratedPoster(
+                imageBytes = bytes,
+                mimeType = mime,
+                prompt = originalPrompt,
+                modelUsed = "pollinations-flux-free",
+                providerLabel = "Fallback Free"
             )
         }
     }
@@ -671,12 +838,12 @@ class AiContentRepository {
     private suspend fun executeImageGenerationRequest(
         modelName: String,
         payload: JSONObject,
-        originalPrompt: String
+        originalPrompt: String,
+        apiKeyOverride: String = GeminiConfig.apiKey()
     ): GeneratedPoster = withContext(Dispatchers.IO) {
-        val apiKey = GeminiConfig.apiKey()
         val request = Request.Builder()
             .url("$GEMINI_BASE_URL/$modelName:generateContent")
-            .header("x-goog-api-key", apiKey)
+            .header("x-goog-api-key", apiKeyOverride)
             .header("Content-Type", "application/json")
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
@@ -689,7 +856,7 @@ class AiContentRepository {
                 } catch (_: Exception) {
                     ""
                 }
-                val safeMessage = GeminiConfig.redactSensitive(apiError)
+                val safeMessage = redactAllKeys(apiError, listOf(apiKeyOverride))
                     .ifBlank { "AI poster generation failed with HTTP ${response.code}." }
                 throw GeminiHttpException(response.code, safeMessage, rawBody)
             }
@@ -721,7 +888,8 @@ class AiContentRepository {
                                 imageBytes = bytes,
                                 mimeType = mimeType,
                                 prompt = originalPrompt,
-                                modelUsed = modelName
+                                modelUsed = modelName,
+                                providerLabel = "Gemini"
                             )
                         }
                     }
@@ -736,6 +904,8 @@ class AiContentRepository {
 
     companion object {
         const val MAX_QUIZ_QUESTIONS = 20
+
+        private val nextGeminiKeyIndex = java.util.concurrent.atomic.AtomicInteger(0)
 
         fun clampQuizCount(count: Int): Int = count.coerceIn(1, MAX_QUIZ_QUESTIONS)
 

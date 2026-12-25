@@ -75,7 +75,8 @@ data class GeneratedPoster(
     val imageBytes: ByteArray,
     val mimeType: String = "image/jpeg",
     val prompt: String = "",
-    val modelUsed: String = PosterImageModel.GEMINI_3_1_FLASH_IMAGE.modelId
+    val modelUsed: String = PosterImageModel.GEMINI_3_1_FLASH_IMAGE.modelId,
+    val providerLabel: String = "Gemini"
 ) {
     val fileExtension: String
         get() = when {
@@ -90,7 +91,8 @@ data class GeneratedPoster(
         return imageBytes.contentEquals(other.imageBytes) &&
             mimeType == other.mimeType &&
             prompt == other.prompt &&
-            modelUsed == other.modelUsed
+            modelUsed == other.modelUsed &&
+            providerLabel == other.providerLabel
     }
 
     override fun hashCode(): Int {
@@ -98,6 +100,7 @@ data class GeneratedPoster(
         result = 31 * result + mimeType.hashCode()
         result = 31 * result + prompt.hashCode()
         result = 31 * result + modelUsed.hashCode()
+        result = 31 * result + providerLabel.hashCode()
         return result
     }
 }
@@ -128,8 +131,18 @@ data class QuizSourceImage(
 }
 
 enum class GalleryMediaKind(val label: String, val maxBytes: Long, val maxLabel: String) {
-    PHOTO("Photo", 10L * 1024L * 1024L, "10 MB"),
-    VIDEO("Video", 50L * 1024L * 1024L, "50 MB")
+    PHOTO("Photo", 100L * 1024L * 1024L, "100 MB"),
+    VIDEO("Video", 300L * 1024L * 1024L, "300 MB");
+
+    companion object {
+        const val STANDARD_PHOTO_LIMIT_BYTES = 10L * 1024L * 1024L
+        const val STANDARD_CLOUD_BOT_LIMIT_BYTES = 50L * 1024L * 1024L
+    }
+}
+
+enum class GalleryPhotoSendMode(val label: String) {
+    AUTO_COMPRESS_PHOTO("Auto-Compress (sendPhoto)"),
+    SEND_AS_DOCUMENT("Uncompressed (sendDocument)")
 }
 
 data class SelectedGalleryMedia(
@@ -172,7 +185,8 @@ data class SelectedGalleryMedia(
 
 data class GalleryMediaDraft(
     val media: SelectedGalleryMedia,
-    val caption: String = ""
+    val caption: String = "",
+    val photoSendMode: GalleryPhotoSendMode = GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO
 )
 
 data class NoticeDraft(
@@ -268,7 +282,8 @@ data class PublishReceipt(
     val postedCount: Int,
     val firstMessageId: Long,
     val sentAsPhoto: Boolean = false,
-    val sentAsVideo: Boolean = false
+    val sentAsVideo: Boolean = false,
+    val sentAsDocument: Boolean = false
 )
 
 sealed interface WorkflowStage {

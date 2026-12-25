@@ -67,9 +67,12 @@ import com.example.ui.components.PolicyModalSheet
 import com.example.ui.components.PublishFailedCard
 import com.example.ui.components.PublishedClearedCard
 import com.example.ui.components.PublishingStageCard
+import com.example.ui.components.ScheduledQueuePanel
+import com.example.ui.components.StudioSettingsModalSheet
 import com.example.ui.components.TelegramChannelCard
 import com.example.ui.components.TemporaryPreviewCard
 import com.example.ui.components.WorkflowStepper
+import com.example.data.TelegramConfig
 import com.example.viewmodel.ManagerViewModel
 import com.example.viewmodel.StudioTab
 import kotlinx.coroutines.Dispatchers
@@ -98,6 +101,12 @@ fun ManagerScreen(
     val isLoadingGalleryMedia by viewModel.isLoadingGalleryMedia.collectAsStateWithLifecycle()
     val galleryMediaError by viewModel.galleryMediaError.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
+    val studioSettings by viewModel.studioSettings.collectAsStateWithLifecycle()
+    val scheduledJobs by viewModel.scheduledJobs.collectAsStateWithLifecycle()
+
+    val hasCustomBotApiUrl = TelegramConfig.isCustomLocalBotApi(studioSettings.effectiveTelegramBaseUrl())
+    val hasWebhookConfigured = studioSettings.schedulerWebhookUrl.isNotBlank()
+    val dailyPosterCount = studioSettings.todayPosterCount()
 
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -168,6 +177,7 @@ fun ManagerScreen(
     }
 
     var showPolicySheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
     var showDiscardDialog by remember { mutableStateOf(false) }
 
     // Hardware/gesture back handling
@@ -226,7 +236,8 @@ fun ManagerScreen(
                         verticalArrangement = Arrangement.spacedBy(16.dp)
                     ) {
                         HeroHeaderCard(
-                            onOpenPolicySheet = { showPolicySheet = true }
+                            onOpenPolicySheet = { showPolicySheet = true },
+                            onOpenSettingsSheet = { showSettingsSheet = true }
                         )
                         StudioTabSwitcher(
                             activeTab = activeTab,
@@ -245,7 +256,16 @@ fun ManagerScreen(
                             onDiscoverGroups = viewModel::discoverTelegramGroups,
                             onSelectGroup = viewModel::selectAndSaveDiscoveredGroup,
                             onVerifyGroup = viewModel::verifyTelegramGroup,
+                            isCustomBotApiActive = hasCustomBotApiUrl,
                             enabled = workflowStage !is WorkflowStage.Publishing
+                        )
+                        ScheduledQueuePanel(
+                            jobs = scheduledJobs,
+                            onSendNow = viewModel::sendScheduledJobNow,
+                            onCancelJob = viewModel::cancelScheduledJob,
+                            onRetryJob = viewModel::retryScheduledJob,
+                            onDeleteJob = viewModel::deleteScheduledJob,
+                            onClearFinished = viewModel::clearFinishedScheduledJobs
                         )
                     }
 
@@ -272,6 +292,11 @@ fun ManagerScreen(
                                 selectedGalleryMedia = selectedGalleryMedia,
                                 isLoadingGalleryMedia = isLoadingGalleryMedia,
                                 galleryMediaError = galleryMediaError,
+                                dailyPosterCount = dailyPosterCount,
+                                lastPosterProviderLabel = studioSettings.lastPosterProviderLabel,
+                                hasCustomBotApiUrl = hasCustomBotApiUrl,
+                                hasWebhookConfigured = hasWebhookConfigured,
+                                onOpenSettingsSheet = { showSettingsSheet = true },
                                 onPickQuizImage = launchQuizImagePicker,
                                 onPickGalleryMedia = launchGalleryMediaPicker,
                                 onDownloadPoster = launchPosterDownload,
@@ -302,7 +327,8 @@ fun ManagerScreen(
                     verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     HeroHeaderCard(
-                        onOpenPolicySheet = { showPolicySheet = true }
+                        onOpenPolicySheet = { showPolicySheet = true },
+                        onOpenSettingsSheet = { showSettingsSheet = true }
                     )
 
                     StudioTabSwitcher(
@@ -333,6 +359,7 @@ fun ManagerScreen(
                                         onDiscoverGroups = viewModel::discoverTelegramGroups,
                                         onSelectGroup = viewModel::selectAndSaveDiscoveredGroup,
                                         onVerifyGroup = viewModel::verifyTelegramGroup,
+                                        isCustomBotApiActive = hasCustomBotApiUrl,
                                         enabled = workflowStage !is WorkflowStage.Publishing
                                     )
 
@@ -351,11 +378,25 @@ fun ManagerScreen(
                                         selectedGalleryMedia = selectedGalleryMedia,
                                         isLoadingGalleryMedia = isLoadingGalleryMedia,
                                         galleryMediaError = galleryMediaError,
+                                        dailyPosterCount = dailyPosterCount,
+                                        lastPosterProviderLabel = studioSettings.lastPosterProviderLabel,
+                                        hasCustomBotApiUrl = hasCustomBotApiUrl,
+                                        hasWebhookConfigured = hasWebhookConfigured,
+                                        onOpenSettingsSheet = { showSettingsSheet = true },
                                         onPickQuizImage = launchQuizImagePicker,
                                         onPickGalleryMedia = launchGalleryMediaPicker,
                                         onDownloadPoster = launchPosterDownload,
                                         onRequestDiscard = { showDiscardDialog = true },
                                         onOpenCheckDetails = { viewModel.selectTab(StudioTab.CHECK_DETAILS) }
+                                    )
+
+                                    ScheduledQueuePanel(
+                                        jobs = scheduledJobs,
+                                        onSendNow = viewModel::sendScheduledJobNow,
+                                        onCancelJob = viewModel::cancelScheduledJob,
+                                        onRetryJob = viewModel::retryScheduledJob,
+                                        onDeleteJob = viewModel::deleteScheduledJob,
+                                        onClearFinished = viewModel::clearFinishedScheduledJobs
                                     )
                                 }
 
@@ -382,6 +423,17 @@ fun ManagerScreen(
 
     if (showPolicySheet) {
         PolicyModalSheet(onDismiss = { showPolicySheet = false })
+    }
+
+    if (showSettingsSheet) {
+        StudioSettingsModalSheet(
+            settings = studioSettings,
+            hasPrimaryGeminiKey = viewModel.isGeminiKeyConfigured,
+            onAddExtraGeminiKey = viewModel::addExtraGeminiKey,
+            onRemoveExtraGeminiKey = viewModel::removeExtraGeminiKey,
+            onSaveProviderSettings = viewModel::saveProviderSettings,
+            onDismiss = { showSettingsSheet = false }
+        )
     }
 
     if (showDiscardDialog) {
@@ -465,6 +517,11 @@ private fun WorkflowStageContent(
     selectedGalleryMedia: SelectedGalleryMedia?,
     isLoadingGalleryMedia: Boolean,
     galleryMediaError: String?,
+    dailyPosterCount: Int,
+    lastPosterProviderLabel: String,
+    hasCustomBotApiUrl: Boolean,
+    hasWebhookConfigured: Boolean,
+    onOpenSettingsSheet: () -> Unit,
     onPickQuizImage: () -> Unit,
     onPickGalleryMedia: () -> Unit,
     onDownloadPoster: (GeneratedPoster) -> Unit,
@@ -511,7 +568,16 @@ private fun WorkflowStageContent(
                     onPickGalleryMediaClick = onPickGalleryMedia,
                     onRemoveGalleryMediaClick = viewModel::removeGalleryMedia,
                     onGalleryCaptionChange = viewModel::updateGalleryCaption,
+                    onGalleryPhotoSendModeChange = viewModel::updateGalleryPhotoSendMode,
+                    onOpenSettingsClick = onOpenSettingsSheet,
                     onProceedGalleryToPreviewClick = viewModel::proceedGalleryToPreview,
+                    dailyPosterCount = dailyPosterCount,
+                    lastPosterProviderLabel = lastPosterProviderLabel,
+                    hasCustomBotApiUrl = hasCustomBotApiUrl,
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onScheduleNotice = viewModel::scheduleNoticeJob,
+                    onSchedulePoster = viewModel::schedulePosterJob,
+                    onScheduleGallery = viewModel::scheduleGalleryJob,
                     onGenerateClick = viewModel::generateDraft
                 )
             }
@@ -540,6 +606,14 @@ private fun WorkflowStageContent(
                     onUpdateMcq = viewModel::updateMcqItemInMemory,
                     onRemoveMcq = viewModel::removeMcqItemInMemory,
                     onUpdateGalleryCaption = viewModel::updateGalleryCaptionInMemory,
+                    onUpdateGalleryPhotoSendMode = viewModel::updateGalleryPhotoSendMode,
+                    dailyPosterCount = dailyPosterCount,
+                    lastPosterProviderLabel = lastPosterProviderLabel,
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onScheduleNotice = viewModel::scheduleNoticeJob,
+                    onScheduleQuiz = viewModel::scheduleQuizJob,
+                    onSchedulePoster = viewModel::schedulePosterJob,
+                    onScheduleGallery = viewModel::scheduleGalleryJob,
                     onRejectAndClear = onRequestDiscard,
                     onProceedToApproval = viewModel::proceedToAdminApproval
                 )
@@ -561,7 +635,8 @@ private fun WorkflowStageContent(
                 PublishingStageCard(
                     currentStep = currentStage.currentStepIndex,
                     totalSteps = currentStage.totalSteps,
-                    uploadProgress = currentStage.uploadProgress
+                    uploadProgress = currentStage.uploadProgress,
+                    onCancelUpload = viewModel::cancelActiveUpload
                 )
             }
 

@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.util.Log
 import com.example.model.GalleryMediaKind
+import com.example.model.GalleryPhotoSendMode
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeDraft
@@ -18,6 +19,7 @@ import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okio.BufferedSink
@@ -65,10 +67,22 @@ data class PublishedNoticeResult(
 
 data class PublishedMediaResult(
     val messageId: Long,
-    val kind: GalleryMediaKind
+    val kind: GalleryMediaKind,
+    val sentAsDocument: Boolean = false
 )
 
 class TelegramRepository {
+
+    @Volatile
+    private var activeBaseUrl: String = TelegramConfig.DEFAULT_API_HOST
+
+    fun updateBaseUrl(rawBaseUrl: String) {
+        activeBaseUrl = TelegramConfig.normalizeBaseUrl(rawBaseUrl)
+            .getOrDefault(TelegramConfig.DEFAULT_API_HOST)
+    }
+
+    private fun endpoint(method: String): String =
+        TelegramConfig.buildEndpointUrl(method, customBaseUrl = activeBaseUrl)
 
     private val moshi: Moshi = Moshi.Builder()
         .addLast(KotlinJsonAdapterFactory())
@@ -81,12 +95,13 @@ class TelegramRepository {
     /**
      * Explicitly configured with NO disk cache and NO HTTP body/URL logger
      * so bot tokens and educational message/quiz bodies are never cached or logged.
+     * Extended writeTimeout supports up to 300 MB videos on Local Bot API servers.
      */
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cache(null)
         .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(60, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
+        .readTimeout(90, TimeUnit.SECONDS)
+        .writeTimeout(600, TimeUnit.SECONDS)
         .build()
 
     private val api: TelegramApiService = Retrofit.Builder()
@@ -108,13 +123,13 @@ class TelegramRepository {
             }
 
             try {
-                val meResp = api.getMe(TelegramConfig.buildEndpointUrl("getMe"))
+                val meResp = api.getMe(endpoint("getMe"))
                 val botUser = parseTelegramResponse(meResp, "Bot identification").getOrElse {
                     return@withContext Result.failure(it)
                 }
 
                 val updatesResp = api.getUpdates(
-                    url = TelegramConfig.buildEndpointUrl("getUpdates"),
+                    url = endpoint("getUpdates"),
                     request = GetUpdatesRequest(limit = 100, timeout = 0)
                 )
                 val updates = parseTelegramResponse(updatesResp, "Group discovery").getOrElse {
@@ -145,8 +160,8 @@ class TelegramRepository {
                 }
 
                 val discoveredGroups = mutableListOf<DiscoveredTelegramGroup>()
-                val getChatMemberUrl = TelegramConfig.buildEndpointUrl("getChatMember")
-                val getChatUrl = TelegramConfig.buildEndpointUrl("getChat")
+                val getChatMemberUrl = endpoint("getChatMember")
+                val getChatUrl = endpoint("getChat")
 
                 for ((chatIdLong, pair) in candidateChats) {
                     val (initialChat, fallbackStatus) = pair
@@ -221,13 +236,13 @@ class TelegramRepository {
             }
 
             try {
-                val meResp = api.getMe(TelegramConfig.buildEndpointUrl("getMe"))
+                val meResp = api.getMe(endpoint("getMe"))
                 val botUser = parseTelegramResponse(meResp, "Bot verification").getOrElse {
                     return@withContext Result.failure(it)
                 }
 
                 val chatResp = api.getChat(
-                    url = TelegramConfig.buildEndpointUrl("getChat"),
+                    url = endpoint("getChat"),
                     request = GetChatRequest(chatId = cleanChatId)
                 )
                 val chatInfo = parseTelegramResponse(
@@ -239,7 +254,7 @@ class TelegramRepository {
                 }
 
                 val memberResp = api.getChatMember(
-                    url = TelegramConfig.buildEndpointUrl("getChatMember"),
+                    url = endpoint("getChatMember"),
                     request = GetChatMemberRequest(
                         chatId = chatInfo.id.toString(),
                         userId = botUser.id
@@ -297,7 +312,7 @@ class TelegramRepository {
 
         try {
             val response = api.sendMessage(
-                url = TelegramConfig.buildEndpointUrl("sendMessage"),
+                url = endpoint("sendMessage"),
                 request = SendMessageRequest(
                     chatId = cleanChatId,
                     text = text,
@@ -374,7 +389,7 @@ class TelegramRepository {
 
         try {
             val response = api.sendPhoto(
-                url = TelegramConfig.buildEndpointUrl("sendPhoto"),
+                url = endpoint("sendPhoto"),
                 chatId = chatIdPart,
                 photo = photoPart,
                 caption = captionPart
@@ -390,7 +405,7 @@ class TelegramRepository {
             var followUpSent = false
             if (needsFollowUp) {
                 val followUpResp = api.sendMessage(
-                    url = TelegramConfig.buildEndpointUrl("sendMessage"),
+                    url = endpoint("sendMessage"),
                     request = SendMessageRequest(
                         chatId = cleanChatId,
                         text = fullText,
@@ -441,6 +456,7 @@ class TelegramRepository {
         targetChatId: String,
         media: SelectedGalleryMedia,
         caption: String,
+        photoSendMode: GalleryPhotoSendMode = GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO,
         onProgress: (Float) -> Unit
     ): Result<PublishedMediaResult> = withContext(Dispatchers.IO) {
         val tokenError = TelegramConfig.botTokenValidationError()
@@ -461,65 +477,148 @@ class TelegramRepository {
         if (media.sizeBytes > media.kind.maxBytes) {
             return@withContext Result.failure(
                 IllegalArgumentException(
-                    "${media.kind.label} exceeds Telegram's ${media.kind.maxLabel} standard limit (${media.formattedSize})."
+                    "${media.kind.label} exceeds app limit of ${media.kind.maxLabel} (${media.formattedSize})."
+                )
+            )
+        }
+
+        val isLargeVideo = media.kind == GalleryMediaKind.VIDEO &&
+            media.sizeBytes > GalleryMediaKind.STANDARD_CLOUD_BOT_LIMIT_BYTES
+        val isCustomServer = TelegramConfig.isCustomLocalBotApi(activeBaseUrl)
+        if (isLargeVideo && !isCustomServer) {
+            return@withContext Result.failure(
+                IllegalArgumentException(
+                    "Video is ${media.formattedSize}, which exceeds standard cloud api.telegram.org's 50 MB limit. Open Settings and set a Custom / Local Telegram Bot API Base URL to upload videos up to 300 MB."
                 )
             )
         }
 
         val uri = Uri.parse(media.uriString)
         val textPlainMedia = "text/plain; charset=utf-8".toMediaType()
-        val mediaContentType = try {
-            media.mimeType.toMediaType()
-        } catch (_: Exception) {
-            if (media.kind == GalleryMediaKind.VIDEO) "video/mp4".toMediaType() else "image/jpeg".toMediaType()
-        }
-
-        val streamingBody = StreamingUriRequestBody(
-            context = context,
-            uri = uri,
-            contentType = mediaContentType,
-            totalBytes = media.sizeBytes,
-            onProgress = onProgress
-        )
-        val fieldName = if (media.kind == GalleryMediaKind.VIDEO) "video" else "photo"
         val safeFileName = media.displayName
             .replace(Regex("""[^\w.\-]"""), "_")
             .ifBlank { "media.${media.fileExtension}" }
-        val filePart = MultipartBody.Part.createFormData(fieldName, safeFileName, streamingBody)
         val chatIdPart = cleanChatId.toRequestBody(textPlainMedia)
         val captionPart = cleanCaption.takeIf { it.isNotBlank() }?.toRequestBody(textPlainMedia)
 
+        val shouldCompressPhoto = media.kind == GalleryMediaKind.PHOTO &&
+            photoSendMode == GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO &&
+            media.sizeBytes > GalleryMediaKind.STANDARD_PHOTO_LIMIT_BYTES
+        val shouldSendAsDocument = media.kind == GalleryMediaKind.PHOTO &&
+            photoSendMode == GalleryPhotoSendMode.SEND_AS_DOCUMENT
+
+        if (shouldSendAsDocument && media.sizeBytes > GalleryMediaKind.STANDARD_CLOUD_BOT_LIMIT_BYTES && !isCustomServer) {
+            return@withContext Result.failure(
+                IllegalArgumentException(
+                    "Uncompressed photo (${media.formattedSize}) exceeds standard cloud api.telegram.org's 50 MB limit. Switch to 'Auto-Compress (sendPhoto)' or configure a Local Bot API Base URL in Settings."
+                )
+            )
+        }
+
         try {
-            val response = if (media.kind == GalleryMediaKind.VIDEO) {
-                api.sendVideo(
-                    url = TelegramConfig.buildEndpointUrl("sendVideo"),
-                    chatId = chatIdPart,
-                    video = filePart,
-                    caption = captionPart,
-                    supportsStreaming = "true".toRequestBody(textPlainMedia)
-                )
-            } else {
-                api.sendPhoto(
-                    url = TelegramConfig.buildEndpointUrl("sendPhoto"),
-                    chatId = chatIdPart,
-                    photo = filePart,
-                    caption = captionPart
-                )
+            val response = when {
+                media.kind == GalleryMediaKind.VIDEO -> {
+                    val mediaContentType = runCatching { media.mimeType.toMediaType() }
+                        .getOrElse { "video/mp4".toMediaType() }
+                    val streamingBody = StreamingUriRequestBody(
+                        context = context,
+                        uri = uri,
+                        contentType = mediaContentType,
+                        totalBytes = media.sizeBytes,
+                        onProgress = onProgress
+                    )
+                    val videoPart = MultipartBody.Part.createFormData("video", safeFileName, streamingBody)
+                    api.sendVideo(
+                        url = endpoint("sendVideo"),
+                        chatId = chatIdPart,
+                        video = videoPart,
+                        caption = captionPart,
+                        supportsStreaming = "true".toRequestBody(textPlainMedia)
+                    )
+                }
+
+                shouldSendAsDocument -> {
+                    val mediaContentType = runCatching { media.mimeType.toMediaType() }
+                        .getOrElse { "application/octet-stream".toMediaType() }
+                    val streamingBody = StreamingUriRequestBody(
+                        context = context,
+                        uri = uri,
+                        contentType = mediaContentType,
+                        totalBytes = media.sizeBytes,
+                        onProgress = onProgress
+                    )
+                    val docPart = MultipartBody.Part.createFormData("document", safeFileName, streamingBody)
+                    api.sendDocument(
+                        url = endpoint("sendDocument"),
+                        chatId = chatIdPart,
+                        document = docPart,
+                        caption = captionPart
+                    )
+                }
+
+                shouldCompressPhoto -> {
+                    val compressedBytes = GalleryMediaHelper.compressPhotoInMemory(context, uri)
+                        .getOrElse { return@withContext Result.failure(it) }
+                    val jpegBody = StreamingByteArrayRequestBody(
+                        bytes = compressedBytes,
+                        contentType = "image/jpeg".toMediaType(),
+                        onProgress = onProgress
+                    )
+                    val photoName = safeFileName.substringBeforeLast('.') + ".jpg"
+                    val photoPart = MultipartBody.Part.createFormData("photo", photoName, jpegBody)
+                    api.sendPhoto(
+                        url = endpoint("sendPhoto"),
+                        chatId = chatIdPart,
+                        photo = photoPart,
+                        caption = captionPart
+                    )
+                }
+
+                else -> {
+                    val mediaContentType = runCatching { media.mimeType.toMediaType() }
+                        .getOrElse { "image/jpeg".toMediaType() }
+                    val streamingBody = StreamingUriRequestBody(
+                        context = context,
+                        uri = uri,
+                        contentType = mediaContentType,
+                        totalBytes = media.sizeBytes,
+                        onProgress = onProgress
+                    )
+                    val photoPart = MultipartBody.Part.createFormData("photo", safeFileName, streamingBody)
+                    api.sendPhoto(
+                        url = endpoint("sendPhoto"),
+                        chatId = chatIdPart,
+                        photo = photoPart,
+                        caption = captionPart
+                    )
+                }
             }
-            val opLabel = if (media.kind == GalleryMediaKind.VIDEO) "Video publish" else "Photo publish"
+
+            val opLabel = when {
+                media.kind == GalleryMediaKind.VIDEO -> "Video publish"
+                shouldSendAsDocument -> "Document photo publish"
+                else -> "Photo publish"
+            }
             val result = parseTelegramResponse(
                 response = response,
                 operation = opLabel,
                 resolveBotUsernameOnAccessError = true
-            ).getOrElse {
-                return@withContext Result.failure(it)
+            ).getOrElse { err ->
+                val raw = err.localizedMessage.orEmpty()
+                val enriched = if (response.code() == 413 || raw.contains("too big", true) || raw.contains("too large", true)) {
+                    "$raw Standard cloud api.telegram.org limits uploads to 50 MB (10 MB for sendPhoto). Configure a Custom / Local Bot API Base URL in Settings for larger files."
+                } else {
+                    raw
+                }
+                return@withContext Result.failure(IllegalStateException(enriched))
             }
             onProgress(1f)
-            Log.i(TAG, "Gallery ${media.kind.label} published permanently to Telegram (HTTP ${response.code()}).")
+            Log.i(TAG, "Gallery ${media.kind.label} published permanently to Telegram (doc=$shouldSendAsDocument, HTTP ${response.code()}).")
             Result.success(
                 PublishedMediaResult(
                     messageId = result.messageId,
-                    kind = media.kind
+                    kind = media.kind,
+                    sentAsDocument = shouldSendAsDocument
                 )
             )
         } catch (e: CancellationException) {
@@ -532,6 +631,66 @@ class TelegramRepository {
                         .ifBlank { "Network error while uploading ${media.kind.label.lowercase()} to Telegram." }
                 )
             )
+        }
+    }
+
+    /**
+     * Dispatches an optional server-side/cron webhook payload when a user configures
+     * a backend Scheduler Webhook URL in Settings.
+     */
+    suspend fun dispatchScheduledWebhook(
+        webhookUrl: String,
+        jsonPayload: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanUrl = TelegramConfig.validateHttpUrl(webhookUrl, "Scheduler Webhook URL")
+            .getOrElse { return@withContext Result.failure(it) }
+        try {
+            val req = Request.Builder()
+                .url(cleanUrl)
+                .header("Content-Type", "application/json")
+                .post(jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    Result.success(Unit)
+                } else {
+                    Result.failure(IllegalStateException("Scheduler webhook returned HTTP ${resp.code}."))
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(
+                IllegalStateException(
+                    TelegramConfig.redactSensitive(e.localizedMessage)
+                        .ifBlank { "Could not reach scheduler webhook." }
+                )
+            )
+        }
+    }
+
+    private class StreamingByteArrayRequestBody(
+        private val bytes: ByteArray,
+        private val contentType: MediaType,
+        private val onProgress: (Float) -> Unit
+    ) : RequestBody() {
+        override fun contentType(): MediaType = contentType
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+            val chunkSize = 16 * 1024
+            var offset = 0
+            var lastReported = -1
+            while (offset < bytes.size) {
+                val len = minOf(chunkSize, bytes.size - offset)
+                sink.write(bytes, offset, len)
+                offset += len
+                val percent = ((offset.toFloat() / bytes.size.toFloat()) * 100f).toInt().coerceIn(0, 99)
+                if (percent != lastReported) {
+                    lastReported = percent
+                    onProgress(percent / 100f)
+                }
+            }
         }
     }
 
@@ -610,7 +769,7 @@ class TelegramRepository {
 
         try {
             val response = api.sendPoll(
-                url = TelegramConfig.buildEndpointUrl("sendPoll"),
+                url = endpoint("sendPoll"),
                 request = SendQuizPollRequest(
                     chatId = cleanChatId,
                     question = cleanQuestion,
@@ -663,7 +822,7 @@ class TelegramRepository {
 
             try {
                 val updatesResp = api.getUpdates(
-                    url = TelegramConfig.buildEndpointUrl("getUpdates"),
+                    url = endpoint("getUpdates"),
                     request = GetUpdatesRequest(
                         offset = offset,
                         limit = 100,
@@ -706,7 +865,7 @@ class TelegramRepository {
         }
 
     private suspend fun fetchBotUsernameQuietly(): String? = try {
-        val resp = api.getMe(TelegramConfig.buildEndpointUrl("getMe"))
+        val resp = api.getMe(endpoint("getMe"))
         if (resp.isSuccessful && resp.body()?.ok == true) {
             resp.body()?.result?.username?.takeIf { it.isNotBlank() }
         } else {
