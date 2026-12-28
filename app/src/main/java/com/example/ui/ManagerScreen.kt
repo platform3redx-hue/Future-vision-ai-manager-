@@ -122,6 +122,7 @@ fun ManagerScreen(
     val galleryMediaError by viewModel.galleryMediaError.collectAsStateWithLifecycle()
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val studioSettings by viewModel.studioSettings.collectAsStateWithLifecycle()
+    val geminiSpeedCheckState by viewModel.geminiSpeedCheckState.collectAsStateWithLifecycle()
     val scheduledJobs by viewModel.scheduledJobs.collectAsStateWithLifecycle()
     val assistantState by viewModel.assistantState.collectAsStateWithLifecycle()
 
@@ -523,6 +524,8 @@ fun ManagerScreen(
         StudioSettingsModalSheet(
             settings = studioSettings,
             hasPrimaryGeminiKey = viewModel.isGeminiKeyConfigured,
+            speedCheckState = geminiSpeedCheckState,
+            onTestKeySpeed = viewModel::testGeminiKeySpeed,
             onAddExtraGeminiKey = viewModel::addExtraGeminiKey,
             onRemoveExtraGeminiKey = viewModel::removeExtraGeminiKey,
             onSaveProviderSettings = viewModel::saveProviderSettings,

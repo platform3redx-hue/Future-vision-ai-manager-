@@ -816,4 +816,37 @@ class PolicyAndWorkflowUnitTest {
         )
         assertTrue(singleBadge.startsWith("Compressed 1 photo (5.0 MB → 120 KB) in "))
     }
+
+    @Test
+    fun geminiKeyPool_prioritizesPrimaryKeyAndSkipsCooledDownSlots() {
+        val pool = com.example.data.AiContentRepository.mergeUniqueKeyPool(
+            primaryKey = "AIzaPrimaryFreshUpdatedKey_001",
+            extraKeys = listOf(
+                "AIzaBackupKeySecond_000000002",
+                "AIzaPrimaryFreshUpdatedKey_001", // duplicate should not repeat
+                "short", // invalid
+                "AIzaBackupKeyThird_0000000003"
+            )
+        )
+        assertEquals(3, pool.size)
+        assertEquals("AIzaPrimaryFreshUpdatedKey_001", pool[0])
+        assertEquals("AIzaBackupKeySecond_000000002", pool[1])
+        assertEquals("AIzaBackupKeyThird_0000000003", pool[2])
+
+        val repoModel = "gemini-2.5-flash"
+        val now = 1_700_000_000_000L
+        com.example.data.AiContentRepository.slotCooldownUntilMs.clear()
+        com.example.data.AiContentRepository.markSlotCooldown(repoModel, pool[0], 60_000L, nowMs = now)
+        assertTrue(com.example.data.AiContentRepository.isSlotCoolingDown(repoModel, pool[0], nowMs = now + 1_000L))
+        val reordered = com.example.data.AiContentRepository.orderKeysByHealth(repoModel, pool, nowMs = now + 1_000L)
+        assertEquals(pool[1], reordered[0])
+        assertEquals(pool[2], reordered[1])
+        assertEquals(pool[0], reordered[2])
+
+        // After cooldown expires or key is marked healthy, primary returns to front
+        com.example.data.AiContentRepository.markSlotHealthy(repoModel, pool[0])
+        assertFalse(com.example.data.AiContentRepository.isSlotCoolingDown(repoModel, pool[0], nowMs = now + 1_000L))
+        assertEquals(pool[0], com.example.data.AiContentRepository.orderKeysByHealth(repoModel, pool, nowMs = now + 1_000L)[0])
+        assertEquals(repoModel, com.example.data.AiContentRepository.preferredFastModel.get())
+    }
 }

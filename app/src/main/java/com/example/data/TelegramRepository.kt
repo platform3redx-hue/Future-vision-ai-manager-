@@ -136,6 +136,23 @@ class TelegramRepository {
         .build()
 
     /**
+     * Pre-warms DNS and TLS connection to the configured Telegram Bot API host in the background
+     * so first sendMessage/sendPoll skips cold-start handshake latency.
+     */
+    fun prewarmConnection() {
+        val request = okhttp3.Request.Builder()
+            .url(activeBaseUrl)
+            .head()
+            .build()
+        fastOkHttpClient.newCall(request).enqueue(object : okhttp3.Callback {
+            override fun onFailure(call: okhttp3.Call, e: java.io.IOException) = Unit
+            override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                response.close()
+            }
+        })
+    }
+
+    /**
      * Extended-timeout streaming client exclusively for large multipart photo/video/document uploads.
      * Supports up to 300 MB videos on Local Bot API servers.
      */

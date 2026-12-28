@@ -114,6 +114,13 @@ sealed interface GroupDiscoveryState {
     data class Failed(val message: String) : GroupDiscoveryState
 }
 
+sealed interface GeminiSpeedCheckState {
+    data object Idle : GeminiSpeedCheckState
+    data object Checking : GeminiSpeedCheckState
+    data class Verified(val modelUsed: String, val latencyMs: Long, val activeKeyCount: Int) : GeminiSpeedCheckState
+    data class Failed(val message: String) : GeminiSpeedCheckState
+}
+
 enum class StudioTab(val label: String) {
     BROADCAST("Broadcast Studio"),
     CHECK_DETAILS("Check Details")
@@ -150,6 +157,9 @@ class ManagerViewModel(
 
     private val _studioSettings = MutableStateFlow(StudioSettings())
     val studioSettings: StateFlow<StudioSettings> = _studioSettings.asStateFlow()
+
+    private val _geminiSpeedCheckState = MutableStateFlow<GeminiSpeedCheckState>(GeminiSpeedCheckState.Idle)
+    val geminiSpeedCheckState: StateFlow<GeminiSpeedCheckState> = _geminiSpeedCheckState.asStateFlow()
 
     private val _scheduledJobs = MutableStateFlow<List<ScheduledJobRecord>>(emptyList())
     val scheduledJobs: StateFlow<List<ScheduledJobRecord>> = _scheduledJobs.asStateFlow()
@@ -294,6 +304,9 @@ class ManagerViewModel(
         get() = GeminiConfig.isConfigured()
 
     init {
+        // Pre-warm DNS/TLS pools in the background so first tap skips handshake latency
+        aiRepository.prewarmConnection()
+        telegramRepository.prewarmConnection()
         viewModelScope.launch {
             val saved = connectionStore.savedConnection.first()
             if (saved.chatId.isNotBlank()) {
@@ -357,7 +370,9 @@ class ManagerViewModel(
         viewModelScope.launch {
             studioSettingsStore.addExtraGeminiKey(rawKey)
                 .onSuccess {
-                    _toastMessage.value = "Backup Gemini key added to rotation pool."
+                    aiRepository.clearHealthCache()
+                    _geminiSpeedCheckState.value = GeminiSpeedCheckState.Idle
+                    _toastMessage.value = "Backup Gemini key added and health cache refreshed."
                 }
                 .onFailure { err ->
                     _toastMessage.value = err.localizedMessage ?: "Invalid Gemini API key."
@@ -368,7 +383,32 @@ class ManagerViewModel(
     fun removeExtraGeminiKey(key: String) {
         viewModelScope.launch {
             studioSettingsStore.removeExtraGeminiKey(key)
+            aiRepository.clearHealthCache()
+            _geminiSpeedCheckState.value = GeminiSpeedCheckState.Idle
             _toastMessage.value = "Backup Gemini key removed."
+        }
+    }
+
+    fun testGeminiKeySpeed() {
+        if (_geminiSpeedCheckState.value is GeminiSpeedCheckState.Checking) return
+        _geminiSpeedCheckState.value = GeminiSpeedCheckState.Checking
+        viewModelScope.launch {
+            try {
+                val res = aiRepository.verifyApiKeySpeed(
+                    extraGeminiKeys = _studioSettings.value.extraGeminiKeys
+                )
+                _geminiSpeedCheckState.value = GeminiSpeedCheckState.Verified(
+                    modelUsed = res.modelUsed,
+                    latencyMs = res.latencyMs,
+                    activeKeyCount = res.activeKeyCount
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val safeMsg = GeminiConfig.redactSensitive(e.localizedMessage)
+                    .ifBlank { "Unable to verify Gemini API key. Check your key and internet." }
+                _geminiSpeedCheckState.value = GeminiSpeedCheckState.Failed(safeMsg)
+            }
         }
     }
 
@@ -643,7 +683,8 @@ class ManagerViewModel(
                 val enhanced = aiRepository.enhancePosterPrompt(
                     rawIdea = rawIdea,
                     noticeTitleHint = existingNotice?.title ?: _formState.value.topicPrompt.trim().take(80),
-                    categoryHint = existingNotice?.category ?: _formState.value.noticeCategory.label
+                    categoryHint = existingNotice?.category ?: _formState.value.noticeCategory.label,
+                    extraGeminiKeys = _studioSettings.value.extraGeminiKeys
                 )
                 _formState.update { it.copy(posterPrompt = enhanced) }
                 _toastMessage.value = "Prompt enhanced! Review or tap Generate Poster."
@@ -964,7 +1005,8 @@ class ManagerViewModel(
                         val notice = aiRepository.generateNotice(
                             topic = currentForm.topicPrompt,
                             category = currentForm.noticeCategory,
-                            audience = currentForm.audience
+                            audience = currentForm.audience,
+                            extraGeminiKeys = s.extraGeminiKeys
                         )
                         val attachedPoster = _composerPoster.value ?: if (currentForm.posterPrompt.isNotBlank()) {
                             try {
@@ -2250,7 +2292,8 @@ class ManagerViewModel(
                 val intent: AssistantParsedIntent = aiRepository.parseAssistantIntent(
                     userCommand = cleanCmd,
                     attachedNote = attachedNote,
-                    hasSelectedGalleryMedia = hasGalleryMedia
+                    hasSelectedGalleryMedia = hasGalleryMedia,
+                    extraGeminiKeys = _studioSettings.value.extraGeminiKeys
                 )
                 executeAssistantIntent(intent, cleanCmd, attachedNote)
             } catch (e: CancellationException) {
@@ -2367,7 +2410,8 @@ class ManagerViewModel(
                 val notice = aiRepository.generateNotice(
                     topic = intent.topic.ifBlank { rawCommand },
                     category = _formState.value.noticeCategory,
-                    audience = _formState.value.audience
+                    audience = _formState.value.audience,
+                    extraGeminiKeys = _studioSettings.value.extraGeminiKeys
                 )
                 _activeTab.value = StudioTab.BROADCAST
                 _formState.update { it.copy(contentType = ContentType.NOTICE) }

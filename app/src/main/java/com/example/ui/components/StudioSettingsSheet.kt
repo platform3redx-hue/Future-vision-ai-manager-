@@ -14,6 +14,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Restore
@@ -21,12 +23,14 @@ import androidx.compose.material.icons.rounded.ScheduleSend
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -45,12 +49,15 @@ import androidx.compose.ui.unit.dp
 import com.example.data.StudioSettings
 import com.example.data.StudioSettingsStore
 import com.example.data.TelegramConfig
+import com.example.viewmodel.GeminiSpeedCheckState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StudioSettingsModalSheet(
     settings: StudioSettings,
     hasPrimaryGeminiKey: Boolean,
+    speedCheckState: GeminiSpeedCheckState = GeminiSpeedCheckState.Idle,
+    onTestKeySpeed: () -> Unit = {},
     onAddExtraGeminiKey: (String) -> Unit,
     onRemoveExtraGeminiKey: (String) -> Unit,
     onSaveProviderSettings: (
@@ -117,14 +124,82 @@ fun StudioSettingsModalSheet(
                     tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(18.dp)
                 )
-                Text("Gemini API Key Pool (Round-Robin)", style = MaterialTheme.typography.titleMedium)
+                Text("Gemini API Key Pool (Primary First)", style = MaterialTheme.typography.titleMedium)
             }
             Text(
-                text = "Primary key from Secrets: " + if (hasPrimaryGeminiKey) "Ready (masked)" else "Missing" +
-                    ". Add optional extra keys below to automatically rotate on 429 / quota limits.",
+                text = "Primary key from Secrets: " +
+                    (if (hasPrimaryGeminiKey) "Ready (masked)" else "Missing") +
+                    ". Updated key is tried first with automatic health-cache failover across backup keys.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedButton(
+                    onClick = onTestKeySpeed,
+                    enabled = speedCheckState !is GeminiSpeedCheckState.Checking,
+                    modifier = Modifier
+                        .height(48.dp)
+                        .testTag("settings_test_gemini_speed_button")
+                ) {
+                    if (speedCheckState is GeminiSpeedCheckState.Checking) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Bolt,
+                            contentDescription = "Test Gemini API key speed",
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Test Key Speed", maxLines = 1)
+                }
+                when (speedCheckState) {
+                    is GeminiSpeedCheckState.Verified -> {
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.tertiary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "${speedCheckState.latencyMs} ms • ${speedCheckState.modelUsed}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    maxLines = 2
+                                )
+                            }
+                        }
+                    }
+                    is GeminiSpeedCheckState.Failed -> {
+                        Text(
+                            text = speedCheckState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    else -> Unit
+                }
+            }
 
             settings.extraGeminiKeys.forEachIndexed { idx, key ->
                 Surface(

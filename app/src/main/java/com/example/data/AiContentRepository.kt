@@ -38,6 +38,7 @@ import kotlinx.coroutines.withTimeout
 import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -47,8 +48,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -67,6 +70,12 @@ data class BatchedQuizGenerationResult(
     val failedBatches: List<NotesBatchRecord>
 )
 
+data class GeminiSpeedCheckResult(
+    val modelUsed: String,
+    val latencyMs: Long,
+    val activeKeyCount: Int
+)
+
 private class GeminiHttpException(
     val statusCode: Int,
     override val message: String,
@@ -82,26 +91,94 @@ class AiContentRepository {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     /**
-     * Shared keep-alive connection pool with zero disk cache and zero body logging.
+     * Shared keep-alive connection pool + high-concurrency Dispatcher (no 5-per-host bottleneck)
+     * with zero disk cache and zero body logging.
      * fastOkHttpClient enforces strict low-latency timeouts for text/OCR/MCQ requests;
      * okHttpClient allows longer generation windows for image poster providers.
      */
-    private val sharedConnectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
+    private val sharedConnectionPool = ConnectionPool(12, 5, TimeUnit.MINUTES)
+    private val sharedDispatcher = Dispatcher().apply {
+        maxRequests = 32
+        maxRequestsPerHost = 16
+    }
 
     private val fastOkHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cache(null)
+        .dispatcher(sharedDispatcher)
         .connectionPool(sharedConnectionPool)
         .retryOnConnectionFailure(true)
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(18, TimeUnit.SECONDS)
-        .writeTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(16, TimeUnit.SECONDS)
+        .writeTimeout(12, TimeUnit.SECONDS)
         .build()
 
     private val okHttpClient: OkHttpClient = fastOkHttpClient.newBuilder()
-        .connectTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(50, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
+
+    /**
+     * Pre-warms DNS and TLS connection to Gemini API in the background so the very first
+     * Notice, MCQ, Voice, or Poster tap avoids cold-start handshake latency.
+     */
+    fun prewarmConnection() {
+        val request = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/")
+            .head()
+            .build()
+        fastOkHttpClient.newCall(request).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) = Unit
+            override fun onResponse(call: Call, response: Response) {
+                response.close()
+            }
+        })
+    }
+
+    fun clearHealthCache() {
+        slotCooldownUntilMs.clear()
+        preferredFastModel.set(null)
+    }
+
+    /**
+     * Sends a tiny 1-token JSON ping to confirm the updated Gemini API key works
+     * and measure live round-trip latency while warming the TLS pool and fastest model hint.
+     */
+    suspend fun verifyApiKeySpeed(extraGeminiKeys: List<String> = emptyList()): GeminiSpeedCheckResult {
+        clearHealthCache()
+        val keyPool = buildGeminiKeyPool(extraGeminiKeys)
+        if (keyPool.isEmpty()) {
+            throw IllegalStateException("GEMINI_API_KEY is missing. Add it in AI Studio Secrets or Settings.")
+        }
+        val pingSchema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("ok", JSONObject().put("type", "BOOLEAN"))
+            })
+            put("required", JSONArray(listOf("ok")))
+        }
+        val pingPayload = buildRequestPayload(
+            systemInstruction = "Return {\"ok\":true}.",
+            userPrompt = "ping",
+            schema = pingSchema,
+            maxOutputTokens = 32,
+            thinkingBudget = 0
+        )
+        val startedMs = System.currentTimeMillis()
+        val (_, usedModel) = executePayloadsWithFallbackDetailed(
+            primaryPayload = pingPayload,
+            fallbackPayload = pingPayload,
+            primaryTimeoutMs = 10_000L,
+            fallbackTimeoutMs = 10_000L,
+            extraGeminiKeys = extraGeminiKeys
+        )
+        val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+        return GeminiSpeedCheckResult(
+            modelUsed = usedModel,
+            latencyMs = elapsedMs,
+            activeKeyCount = keyPool.size
+        )
+    }
 
     private fun buildNoticeSchemaJson(): JSONObject = JSONObject().apply {
         put("type", "OBJECT")
@@ -198,6 +275,7 @@ class AiContentRepository {
             put("responseMimeType", "application/json")
             put("responseSchema", schema)
             put("maxOutputTokens", maxOutputTokens)
+            put("temperature", 0.2)
             if (thinkingBudget != null) {
                 put("thinkingConfig", JSONObject().apply {
                     put("thinkingBudget", thinkingBudget)
@@ -329,6 +407,7 @@ class AiContentRepository {
             put("responseMimeType", "application/json")
             put("responseSchema", schema)
             put("maxOutputTokens", maxOutputTokens)
+            put("temperature", 0.2)
             if (thinkingBudget != null) {
                 put("thinkingConfig", JSONObject().apply {
                     put("thinkingBudget", thinkingBudget)
@@ -349,7 +428,21 @@ class AiContentRepository {
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
         extraGeminiKeys: List<String> = emptyList()
-    ): String {
+    ): String = executePayloadsWithFallbackDetailed(
+        primaryPayload = primaryPayload,
+        fallbackPayload = fallbackPayload,
+        primaryTimeoutMs = primaryTimeoutMs,
+        fallbackTimeoutMs = fallbackTimeoutMs,
+        extraGeminiKeys = extraGeminiKeys
+    ).first
+
+    private suspend fun executePayloadsWithFallbackDetailed(
+        primaryPayload: JSONObject,
+        fallbackPayload: JSONObject,
+        primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
+        fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
+        extraGeminiKeys: List<String> = emptyList()
+    ): Pair<String, String> {
         val keyPool = buildGeminiKeyPool(extraGeminiKeys)
         if (keyPool.isEmpty()) {
             throw IllegalStateException(
@@ -357,95 +450,116 @@ class AiContentRepository {
             )
         }
 
-        val modelChain = listOf(
+        val baseChain = listOf(
             Triple(PRIMARY_MODEL, primaryPayload, primaryTimeoutMs),
             Triple(FALLBACK_MODEL, fallbackPayload, fallbackTimeoutMs),
             Triple(SECONDARY_FALLBACK_MODEL, stripThinkingConfig(fallbackPayload), fallbackTimeoutMs)
         )
+        // Promote the last fast, healthy model to position 0 for instant 0ms-overhead routing.
+        val stickyModel = preferredFastModel.get()
+        val modelChain = if (stickyModel != null) {
+            val preferred = baseChain.filter { it.first == stickyModel }
+            val rest = baseChain.filterNot { it.first == stickyModel }
+            preferred + rest
+        } else {
+            baseChain
+        }
 
-        var lastError: Exception? = null
-        val startKeyIdx = (nextGeminiKeyIndex.getAndIncrement() and Int.MAX_VALUE) % keyPool.size
-
-        for ((modelIdx, modelEntry) in modelChain.withIndex()) {
-            val (modelName, payload, timeoutMs) = modelEntry
-            var attemptedPlainWithoutThinking = false
-
-            for (keyOffset in keyPool.indices) {
-                val activeKey = keyPool[(startKeyIdx + keyOffset) % keyPool.size]
-                // Fail over rapidly across models/keys after 1 attempt per slot; retry once only on final model.
-                val maxAttemptsPerKey = if (keyPool.size == 1 && modelIdx == modelChain.lastIndex) 2 else 1
-
-                for (attempt in 0 until maxAttemptsPerKey) {
-                    try {
-                        val effectivePayload = if (attemptedPlainWithoutThinking) {
-                            stripThinkingConfig(payload)
-                        } else {
-                            payload
-                        }
-                        return withTimeout(timeoutMs) {
-                            executeGeminiRequest(modelName, effectivePayload, apiKeyOverride = activeKey)
-                        }
-                    } catch (e: TimeoutCancellationException) {
-                        currentCoroutineContext().ensureActive()
-                        lastError = e
-                        Log.w(TAG, "Gemini model $modelName timed out after ${timeoutMs}ms (key slot #${keyOffset + 1}).")
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: GeminiHttpException) {
-                        lastError = e
-                        val lower = e.message.lowercase()
-                        val isThinkingUnsupported = e.statusCode == 400 &&
-                            ("thinking" in lower || "unknown name" in lower || "invalid argument" in lower)
-                        if (isThinkingUnsupported && !attemptedPlainWithoutThinking) {
-                            attemptedPlainWithoutThinking = true
-                            try {
-                                return withTimeout(timeoutMs) {
-                                    executeGeminiRequest(modelName, stripThinkingConfig(payload), apiKeyOverride = activeKey)
-                                }
-                            } catch (retryCancel: CancellationException) {
-                                throw retryCancel
-                            } catch (retryErr: Exception) {
-                                lastError = retryErr
-                            }
-                        }
-                        val canRetryOrRotate = e.statusCode in setOf(404, 429, 500, 503, 504) ||
-                            "resource_exhausted" in lower ||
-                            "quota" in lower
-                        if (!canRetryOrRotate) {
-                            throw IllegalStateException(
-                                redactAllKeys(e.message, keyPool).ifBlank { "Gemini API error (HTTP ${e.statusCode})." }
-                            )
-                        }
-                        if (attempt + 1 < maxAttemptsPerKey) {
-                            val hintSec = parseRetryAfterSeconds(e.rawErrorBody.ifBlank { e.message })
-                            val backoffMs = if (hintSec != null && hintSec in 1..2) hintSec * 1000L else 450L
-                            delay(backoffMs)
-                        }
-                        Log.w(TAG, "Gemini model $modelName hit HTTP ${e.statusCode}; rotating key/model.")
-                    } catch (e: Exception) {
-                        lastError = e
-                        if (!isTransientFailure(e)) {
-                            throw IllegalStateException(
-                                redactAllKeys(e.localizedMessage.orEmpty(), keyPool)
-                                    .ifBlank { "Failed calling Gemini model $modelName." }
-                            )
-                        }
-                        if (attempt + 1 < maxAttemptsPerKey) {
-                            delay(400L)
-                        }
-                    }
+        val nowMs = System.currentTimeMillis()
+        // Build ordered attempts: healthy slots first (always prioritizing fresh primary key #0),
+        // keeping cooled-down slots only as last-resort fallback so dead keys never slow requests down.
+        val healthyAttempts = mutableListOf<Pair<Triple<String, JSONObject, Long>, String>>()
+        val cooldownAttempts = mutableListOf<Pair<Triple<String, JSONObject, Long>, String>>()
+        for (modelEntry in modelChain) {
+            for (key in keyPool) {
+                val pair = modelEntry to key
+                if (isSlotCoolingDown(modelEntry.first, key, nowMs)) {
+                    cooldownAttempts.add(pair)
+                } else {
+                    healthyAttempts.add(pair)
                 }
             }
-            if (modelIdx < modelChain.lastIndex) {
-                delay(150L)
+        }
+        val attemptPlan = if (healthyAttempts.isNotEmpty()) {
+            healthyAttempts + cooldownAttempts.take(2)
+        } else {
+            healthyAttempts + cooldownAttempts
+        }
+
+        var lastError: Exception? = null
+        val thinkingUnsupportedModels = mutableSetOf<String>()
+
+        for ((planIdx, slot) in attemptPlan.withIndex()) {
+            val (modelEntry, activeKey) = slot
+            val (modelName, payload, timeoutMs) = modelEntry
+            val skipThinking = modelName in thinkingUnsupportedModels
+
+            try {
+                val effectivePayload = if (skipThinking) stripThinkingConfig(payload) else payload
+                val text = withTimeout(timeoutMs) {
+                    executeGeminiRequest(modelName, effectivePayload, apiKeyOverride = activeKey)
+                }
+                markSlotHealthy(modelName, activeKey)
+                return text to modelName
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                lastError = e
+                markSlotCooldown(modelName, activeKey, COOLDOWN_TIMEOUT_MS)
+                Log.w(TAG, "Gemini model $modelName timed out after ${timeoutMs}ms; switching immediately.")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: GeminiHttpException) {
+                lastError = e
+                val lower = e.message.lowercase()
+                val isThinkingUnsupported = e.statusCode == 400 &&
+                    ("thinking" in lower || "unknown name" in lower || "invalid argument" in lower)
+                if (isThinkingUnsupported && modelName !in thinkingUnsupportedModels) {
+                    thinkingUnsupportedModels.add(modelName)
+                    try {
+                        val text = withTimeout(timeoutMs) {
+                            executeGeminiRequest(modelName, stripThinkingConfig(payload), apiKeyOverride = activeKey)
+                        }
+                        markSlotHealthy(modelName, activeKey)
+                        return text to modelName
+                    } catch (retryCancel: CancellationException) {
+                        throw retryCancel
+                    } catch (retryErr: Exception) {
+                        lastError = retryErr
+                    }
+                }
+                val isAuthFailure = e.statusCode in setOf(401, 403)
+                val isModelMissing = e.statusCode == 404
+                val isQuota = e.statusCode == 429 || "resource_exhausted" in lower || "quota" in lower
+                when {
+                    isAuthFailure || isModelMissing -> markSlotCooldown(modelName, activeKey, COOLDOWN_HARD_ERROR_MS)
+                    isQuota -> markSlotCooldown(modelName, activeKey, COOLDOWN_QUOTA_MS)
+                    e.statusCode in setOf(500, 503, 504) -> markSlotCooldown(modelName, activeKey, COOLDOWN_TIMEOUT_MS)
+                }
+                val canFailOver = isQuota || isModelMissing || e.statusCode in setOf(500, 503, 504) ||
+                    (isAuthFailure && planIdx < attemptPlan.lastIndex)
+                if (!canFailOver) {
+                    throw IllegalStateException(
+                        redactAllKeys(e.message, keyPool).ifBlank { "Gemini API error (HTTP ${e.statusCode})." }
+                    )
+                }
+                Log.w(TAG, "Gemini model $modelName hit HTTP ${e.statusCode}; failing over immediately.")
+            } catch (e: Exception) {
+                lastError = e
+                if (!isTransientFailure(e)) {
+                    throw IllegalStateException(
+                        redactAllKeys(e.localizedMessage.orEmpty(), keyPool)
+                            .ifBlank { "Failed calling Gemini model $modelName." }
+                    )
+                }
+                markSlotCooldown(modelName, activeKey, COOLDOWN_TIMEOUT_MS)
             }
         }
 
         val err = lastError
         val safeMsg = when (err) {
-            is TimeoutCancellationException -> "Request timed out (15s). Tap Retry Now or try fewer photos."
+            is TimeoutCancellationException -> "Request timed out (15s). Tap Retry Now or check your network."
             is GeminiHttpException -> redactAllKeys(err.message, keyPool)
-                .ifBlank { "Gemini quota/rate limit reached (HTTP ${err.statusCode}). Wait briefly or add a backup key in Settings." }
+                .ifBlank { "Gemini quota/rate limit reached (HTTP ${err.statusCode}). Check your API key in Settings." }
             else -> redactAllKeys(err?.localizedMessage.orEmpty(), keyPool)
                 .ifBlank { "All configured Gemini models failed. Please try again." }
         }
@@ -487,7 +601,8 @@ class AiContentRepository {
     suspend fun generateNotice(
         topic: String,
         category: NoticeCategory,
-        audience: String
+        audience: String,
+        extraGeminiKeys: List<String> = emptyList()
     ): NoticeDraft {
         val instruction = "Academic Telegram notice writer. Return concise JSON only, no filler, under 1500 chars."
 
@@ -501,7 +616,8 @@ class AiContentRepository {
             systemInstruction = instruction,
             userPrompt = prompt,
             schema = buildNoticeSchemaJson(),
-            maxOutputTokens = 1536
+            maxOutputTokens = 1024,
+            extraGeminiKeys = extraGeminiKeys
         )
 
         if (jsonString.isBlank()) {
@@ -810,6 +926,7 @@ class AiContentRepository {
         userCommand: String,
         attachedNote: AttachedAssistantNote?,
         hasSelectedGalleryMedia: Boolean,
+        extraGeminiKeys: List<String> = emptyList(),
         nowEpochMs: Long = System.currentTimeMillis()
     ): AssistantParsedIntent {
         val cleanCmd = userCommand.trim()
@@ -822,18 +939,11 @@ class AiContentRepository {
         }
         val currentIstLabel = istFormatter.format(java.util.Date(nowEpochMs))
 
-        val systemInstruction = "You are the intelligent intent parser for Future Vision's polite female Indian AI assistant speaking Hinglish to Piyush sir. " +
-            "Analyze the user's Hindi/Hinglish/English command and context, and return strict JSON matching the schema. " +
-            "Supported actions: " +
-            "generate_mcq_quiz (create objective questions/MCQs/quiz polls from attached notes or topic), " +
-            "draft_notice (draft a notice/announcement), " +
-            "generate_poster (create an AI notice poster), " +
-            "send_gallery (prepare/schedule the already selected gallery photo/video), " +
-            "general_chat (conversational help or clarification). " +
-            "When the user says 'number wise' or asks for objective questions in order, set numberWise=true. " +
-            "When the user mentions a time like 'shaam 6 baje' (18:00), 'subah 9 baje' (09:00), 'kal 8 baje' (dayOffset=1, hour24=8), or 'abhi se 10 min baad', set shouldSchedule=true and fill scheduledHour24 (0-23), scheduledMinute (0-59), dayOffset (0=today, 1=tomorrow), and scheduledTimeIsoIst (YYYY-MM-DDTHH:mm in Asia/Kolkata IST). " +
-            "If the user does not specify a count for MCQs, default questionCount=5 (range 1..20). " +
-            "Provide a warm, short, respectful Hinglish spokenReply addressing 'Piyush sir'."
+        val systemInstruction = "Intent parser for Future Vision's polite female Hinglish AI assistant (user: Piyush sir). " +
+            "Return strict JSON. Actions: generate_mcq_quiz, draft_notice, generate_poster, send_gallery, general_chat. " +
+            "numberWise=true if user wants numbered MCQs. Default questionCount=5 (1..20). " +
+            "For times like 'shaam 6 baje' (18:00), 'subah 9 baje' (09:00), 'kal 8 baje' (dayOffset=1,hour24=8), set shouldSchedule=true + IST fields. " +
+            "Keep spokenReply short, warm, Hinglish."
 
         val schema = JSONObject().apply {
             put("type", "OBJECT")
@@ -844,61 +954,48 @@ class AiContentRepository {
                 })
                 put("topic", JSONObject().apply {
                     put("type", "STRING")
-                    put("description", "Extracted subject, notice text, or poster description")
                 })
                 put("questionCount", JSONObject().apply {
                     put("type", "INTEGER")
-                    put("description", "Number of MCQ questions requested (1..20)")
                 })
                 put("numberWise", JSONObject().apply {
                     put("type", "BOOLEAN")
-                    put("description", "True when questions should be prefixed 1., 2., 3.")
                 })
                 put("shouldSchedule", JSONObject().apply {
                     put("type", "BOOLEAN")
                 })
                 put("scheduledTimeIsoIst", JSONObject().apply {
                     put("type", "STRING")
-                    put("description", "ISO date-time YYYY-MM-DDTHH:mm in IST if scheduling")
                 })
                 put("scheduledHour24", JSONObject().apply {
                     put("type", "INTEGER")
-                    put("description", "Hour in 24-hour IST format (0..23)")
                 })
                 put("scheduledMinute", JSONObject().apply {
                     put("type", "INTEGER")
-                    put("description", "Minute (0..59)")
                 })
                 put("dayOffset", JSONObject().apply {
                     put("type", "INTEGER")
-                    put("description", "0 for today, 1 for tomorrow")
                 })
                 put("spokenReply", JSONObject().apply {
                     put("type", "STRING")
-                    put("description", "Short friendly Hinglish reply for TTS")
                 })
             })
             put("required", JSONArray(listOf("action", "spokenReply")))
         }
 
         val userPrompt = buildString {
-            append("Current local IST time: ").append(currentIstLabel).append('\n')
-            append("Attached notes: ")
-            if (attachedNote != null) {
-                append(attachedNote.kind.label).append(" (").append(attachedNote.displayName).append(")")
-            } else {
-                append("None")
-            }
-            append('\n')
-            append("Gallery media selected: ").append(if (hasSelectedGalleryMedia) "Yes" else "No").append('\n')
-            append("Command: ").append(cleanCmd)
+            append("IST:").append(currentIstLabel)
+            append(" | Note:").append(attachedNote?.let { "${it.kind.label}:${it.displayName}" } ?: "None")
+            append(" | Gallery:").append(if (hasSelectedGalleryMedia) "Yes" else "No")
+            append("\nCmd:").append(cleanCmd)
         }
 
         val jsonString = generateJsonWithFallback(
             systemInstruction = systemInstruction,
             userPrompt = userPrompt,
             schema = schema,
-            maxOutputTokens = 1024
+            maxOutputTokens = 512,
+            extraGeminiKeys = extraGeminiKeys
         )
         val json = JSONObject(jsonString)
         val action = AssistantActionType.fromWire(json.optString("action", "general_chat"))
@@ -1020,50 +1117,40 @@ class AiContentRepository {
     suspend fun enhancePosterPrompt(
         rawIdea: String,
         noticeTitleHint: String = "",
-        categoryHint: String = ""
+        categoryHint: String = "",
+        extraGeminiKeys: List<String> = emptyList()
     ): String {
         val cleanIdea = rawIdea.trim()
         if (cleanIdea.isBlank()) {
             throw IllegalArgumentException("Enter a short idea in the AI Poster Prompt box first.")
         }
 
-        val systemInstruction = "You are a senior visual art director specializing in high-impact Indian coaching, school, and exam announcement posters (supporting English and Hinglish input). " +
-            "Rewrite the user's short idea into ONE crisp, detailed, ready-to-generate image prompt while strictly keeping the user's EXACT original topic, brand/class name, and intent intact. " +
-            "Explicitly specify: " +
-            "(1) vertical 3:4 portrait poster composition with generous safe margins on all sides so nothing clips in Telegram previews, " +
-            "(2) clean visual hierarchy with exact headline/subheadline/date/CTA text placement zones (short, exact, legible labels only), " +
-            "(3) cohesive high-contrast color theme (default royal blue, cyan, and warm gold unless user requested others), " +
-            "(4) polished coaching/exam branding feel with subtle academic icons, clean lighting, and balanced whitespace, " +
-            "(5) strict quality guardrails: no gibberish text, no misspelled words, no distorted letters, no cluttered overlays, and no watermarks. " +
-            "Return JSON matching the schema with no markdown fences."
+        val systemInstruction = "Expert Indian coaching/exam poster art director (English/Hinglish input). " +
+            "Rewrite into ONE crisp 60-110 word English 3:4 portrait poster prompt keeping exact topic/brand intact: " +
+            "safe margins, clear headline/date/CTA zones, royal blue/cyan/gold theme unless asked otherwise, clean lighting, no gibberish/watermarks. JSON only."
 
         val schema = JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
                 put("enhancedPrompt", JSONObject().apply {
                     put("type", "STRING")
-                    put("description", "Single refined English poster generation prompt between 60 and 130 words")
                 })
             })
             put("required", JSONArray(listOf("enhancedPrompt")))
         }
 
         val userPrompt = buildString {
-            append("Original topic/idea (keep intact): ").append(cleanIdea).append('\n')
-            if (categoryHint.isNotBlank()) {
-                append("Category: ").append(categoryHint.trim()).append('\n')
-            }
-            if (noticeTitleHint.isNotBlank()) {
-                append("Notice/branding context: ").append(noticeTitleHint.trim()).append('\n')
-            }
-            append("Convert into a high-clarity 3:4 portrait educational poster prompt with safe margins, exact text placement, and zero gibberish or watermarks.")
+            append("Idea:").append(cleanIdea)
+            if (categoryHint.isNotBlank()) append(" | Cat:").append(categoryHint.trim())
+            if (noticeTitleHint.isNotBlank()) append(" | Title:").append(noticeTitleHint.trim())
         }
 
         val jsonString = generateJsonWithFallback(
             systemInstruction = systemInstruction,
             userPrompt = userPrompt,
             schema = schema,
-            maxOutputTokens = 1024
+            maxOutputTokens = 384,
+            extraGeminiKeys = extraGeminiKeys
         )
         val enhanced = JSONObject(jsonString).optString("enhancedPrompt").trim()
         if (enhanced.isBlank()) {
@@ -1139,11 +1226,11 @@ class AiContentRepository {
             if (cleanHfToken.isNotBlank()) add(cleanHfToken)
         }
 
-        // 1. Round-robin rotation through all configured Gemini API keys
+        // 1. Prioritize healthy primary Gemini API key first, skipping keys on cooldown
         if (keyPool.isNotEmpty()) {
-            val startIdx = (nextGeminiKeyIndex.getAndIncrement() and Int.MAX_VALUE) % keyPool.size
-            for (offset in keyPool.indices) {
-                val activeKey = keyPool[(startIdx + offset) % keyPool.size]
+            val nowMs = System.currentTimeMillis()
+            val orderedKeys = orderKeysByHealth(modelId, keyPool, nowMs)
+            for ((offset, activeKey) in orderedKeys.withIndex()) {
                 try {
                     val poster = withTimeout(IMAGE_TIMEOUT_MS) {
                         executeImageGenerationRequest(
@@ -1153,10 +1240,12 @@ class AiContentRepository {
                             apiKeyOverride = activeKey
                         )
                     }
+                    slotCooldownUntilMs.remove(slotKey(modelId, activeKey))
                     Log.i(TAG, "Ephemeral notice poster generated in memory via $modelId (key slot #${offset + 1}).")
                     return poster.copy(providerLabel = "Gemini")
                 } catch (e: TimeoutCancellationException) {
                     currentCoroutineContext().ensureActive()
+                    markSlotCooldown(modelId, activeKey, COOLDOWN_TIMEOUT_MS)
                     lastGeminiError = PosterErrorInfo(
                         modelName = modelId,
                         reason = "Image generation timed out. Switching to fallback provider if available.",
@@ -1176,7 +1265,15 @@ class AiContentRepository {
                         suggestedFallback = fallbackSuggestion
                     )
                     lastGeminiError = info
+                    val isHard = e.statusCode in setOf(401, 403, 404)
                     val shouldRotateOrFallback = info.isQuotaOrRateLimit || e.statusCode in setOf(404, 429, 503, 504)
+                    if (isHard) {
+                        markSlotCooldown(modelId, activeKey, COOLDOWN_HARD_ERROR_MS)
+                    } else if (info.isQuotaOrRateLimit || e.statusCode == 429) {
+                        markSlotCooldown(modelId, activeKey, COOLDOWN_QUOTA_MS)
+                    } else if (e.statusCode in setOf(503, 504)) {
+                        markSlotCooldown(modelId, activeKey, COOLDOWN_TIMEOUT_MS)
+                    }
                     if (!shouldRotateOrFallback) {
                         break
                     }
@@ -1240,19 +1337,11 @@ class AiContentRepository {
         )
     }
 
-    private fun buildGeminiKeyPool(extraKeys: List<String>): List<String> {
-        val pool = linkedSetOf<String>()
-        if (GeminiConfig.isConfigured()) {
-            pool.add(GeminiConfig.apiKey())
-        }
-        extraKeys.forEach { key ->
-            val trimmed = key.trim()
-            if (trimmed.length >= 20 && !trimmed.contains(" ")) {
-                pool.add(trimmed)
-            }
-        }
-        return pool.toList()
-    }
+    private fun buildGeminiKeyPool(extraKeys: List<String>): List<String> =
+        mergeUniqueKeyPool(
+            primaryKey = if (GeminiConfig.isConfigured()) GeminiConfig.apiKey() else null,
+            extraKeys = extraKeys
+        )
 
     private fun redactAllKeys(raw: String, keys: List<String>): String {
         var sanitized = GeminiConfig.redactSensitive(raw)
@@ -1408,7 +1497,69 @@ class AiContentRepository {
         const val NOTES_BATCH_SIZE = 3
         const val NOTES_MAX_CONCURRENCY = 3
 
-        private val nextGeminiKeyIndex = java.util.concurrent.atomic.AtomicInteger(0)
+        private const val COOLDOWN_TIMEOUT_MS = 45_000L
+        private const val COOLDOWN_QUOTA_MS = 60_000L
+        private const val COOLDOWN_HARD_ERROR_MS = 5L * 60_000L
+
+        internal val slotCooldownUntilMs = ConcurrentHashMap<String, Long>()
+        internal val preferredFastModel = AtomicReference<String?>(null)
+
+        internal fun slotKey(modelName: String, apiKey: String): String =
+            "$modelName#${apiKey.hashCode()}"
+
+        internal fun isSlotCoolingDown(
+            modelName: String,
+            apiKey: String,
+            nowMs: Long = System.currentTimeMillis()
+        ): Boolean {
+            val until = slotCooldownUntilMs[slotKey(modelName, apiKey)] ?: return false
+            if (until <= nowMs) {
+                slotCooldownUntilMs.remove(slotKey(modelName, apiKey))
+                return false
+            }
+            return true
+        }
+
+        internal fun markSlotCooldown(
+            modelName: String,
+            apiKey: String,
+            durationMs: Long,
+            nowMs: Long = System.currentTimeMillis()
+        ) {
+            slotCooldownUntilMs[slotKey(modelName, apiKey)] = nowMs + durationMs
+            if (preferredFastModel.get() == modelName) {
+                preferredFastModel.compareAndSet(modelName, null)
+            }
+        }
+
+        internal fun markSlotHealthy(modelName: String, apiKey: String) {
+            slotCooldownUntilMs.remove(slotKey(modelName, apiKey))
+            preferredFastModel.set(modelName)
+        }
+
+        internal fun orderKeysByHealth(
+            modelName: String,
+            keyPool: List<String>,
+            nowMs: Long = System.currentTimeMillis()
+        ): List<String> {
+            val (cooling, healthy) = keyPool.partition { isSlotCoolingDown(modelName, it, nowMs) }
+            return healthy + cooling
+        }
+
+        fun mergeUniqueKeyPool(primaryKey: String?, extraKeys: List<String>): List<String> {
+            val pool = linkedSetOf<String>()
+            val cleanPrimary = primaryKey?.trim().orEmpty()
+            if (cleanPrimary.isNotBlank() && cleanPrimary != "MY_GEMINI_API_KEY") {
+                pool.add(cleanPrimary)
+            }
+            extraKeys.forEach { key ->
+                val trimmed = key.trim()
+                if (trimmed.length >= 20 && !trimmed.contains(" ")) {
+                    pool.add(trimmed)
+                }
+            }
+            return pool.toList()
+        }
 
         fun clampQuizCount(count: Int): Int = count.coerceIn(1, MAX_QUIZ_QUESTIONS)
 
