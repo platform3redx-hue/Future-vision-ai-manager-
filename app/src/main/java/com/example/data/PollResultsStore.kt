@@ -57,25 +57,35 @@ class PollResultsStore(private val context: Context) {
     }
 
     suspend fun savePublishedPoll(record: PublishedPollRecord) {
+        savePublishedPolls(listOf(record))
+    }
+
+    suspend fun savePublishedPolls(records: List<PublishedPollRecord>) {
+        if (records.isEmpty()) return
         context.pollResultsDataStore.edit { prefs ->
             val currentPolls = decodePolls(prefs[Keys.PUBLISHED_POLLS_JSON]).toMutableList()
-            val existingIdx = currentPolls.indexOfFirst { it.pollId == record.pollId }
-            if (existingIdx >= 0) {
-                currentPolls[existingIdx] = record
-            } else {
-                currentPolls.add(record)
+            val recordsByPollId = linkedMapOf<String, PublishedPollRecord>()
+            for (record in records) {
+                recordsByPollId[record.pollId] = record
+                val existingIdx = currentPolls.indexOfFirst { it.pollId == record.pollId }
+                if (existingIdx >= 0) {
+                    currentPolls[existingIdx] = record
+                } else {
+                    currentPolls.add(record)
+                }
             }
             prefs[Keys.PUBLISHED_POLLS_JSON] = pollsAdapter.toJson(currentPolls)
 
-            // Reconcile any previously synced answers for this poll ID
+            // Reconcile any previously synced answers for all newly saved poll IDs in one pass
             val currentAnswers = decodeAnswers(prefs[Keys.STUDENT_ANSWERS_JSON])
             var updated = false
             val reconciled = currentAnswers.map { ans ->
-                if (ans.pollId == record.pollId) {
+                val matched = recordsByPollId[ans.pollId]
+                if (matched != null) {
                     updated = true
                     ans.copy(
-                        topicName = record.topicName,
-                        isCorrect = ans.optionIds.firstOrNull() == record.correctOptionId
+                        topicName = matched.topicName,
+                        isCorrect = ans.optionIds.firstOrNull() == matched.correctOptionId
                     )
                 } else {
                     ans

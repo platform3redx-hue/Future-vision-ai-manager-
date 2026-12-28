@@ -97,6 +97,14 @@ import com.example.model.AssistantUiState
 import com.example.model.AttachedAssistantNote
 import com.example.model.AttachedNoteKind
 import com.example.model.VoiceAvatarState
+import com.example.ui.theme.AuroraTeal
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.EmeraldLuxe
+import com.example.ui.theme.GoldShimmer
+import com.example.ui.theme.PearlWhite
+import com.example.ui.theme.RoseCrimson
+import com.example.ui.theme.SilverMist
+import com.example.ui.theme.VelvetAbyss
 import kotlin.math.roundToInt
 
 /**
@@ -221,10 +229,10 @@ private fun DraggableAvatarFab(
     } else null
 
     val ringColor = when (avatarState) {
-        VoiceAvatarState.LISTENING -> Color(0xFFEF4444)
-        VoiceAvatarState.THINKING -> Color(0xFFF59E0B)
-        VoiceAvatarState.SPEAKING -> Color(0xFF22D3EE)
-        VoiceAvatarState.IDLE -> if (isVoiceEnabled) Color(0xFF22D3EE) else MaterialTheme.colorScheme.primary
+        VoiceAvatarState.LISTENING -> RoseCrimson
+        VoiceAvatarState.THINKING -> ChampagneGold
+        VoiceAvatarState.SPEAKING -> AuroraTeal
+        VoiceAvatarState.IDLE -> if (isVoiceEnabled) GoldShimmer else MaterialTheme.colorScheme.primary
     }
 
     Box(
@@ -241,9 +249,9 @@ private fun DraggableAvatarFab(
         )
         Surface(
             shape = CircleShape,
-            shadowElevation = 8.dp,
-            border = BorderStroke(2.5.dp, ringColor),
-            color = Color(0xFF0A1628),
+            shadowElevation = 10.dp,
+            border = BorderStroke(2.dp, ringColor),
+            color = VelvetAbyss,
             modifier = Modifier
                 .size(58.dp)
                 .clip(CircleShape)
@@ -265,8 +273,8 @@ private fun DraggableAvatarFab(
                 .padding(3.dp)
                 .size(14.dp)
                 .clip(CircleShape)
-                .background(if (isVoiceEnabled) Color(0xFF10B981) else Color(0xFF64748B))
-                .border(2.dp, Color.White, CircleShape)
+                .background(if (isVoiceEnabled) EmeraldLuxe else SilverMist)
+                .border(2.dp, PearlWhite, CircleShape)
         )
     }
 }
@@ -637,7 +645,8 @@ private fun AnimatedFemaleAvatarStage(
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = Color(0xFF0A1628),
+        color = VelvetAbyss,
+        border = premiumGlassBorder(accentGold = true),
         modifier = Modifier.fillMaxWidth()
     ) {
         Row(
@@ -658,7 +667,7 @@ private fun AnimatedFemaleAvatarStage(
                                 .size(78.dp)
                                 .scale(ringScale)
                                 .clip(CircleShape)
-                                .background(Color(0xFFEF4444).copy(alpha = 0.28f))
+                                .background(RoseCrimson.copy(alpha = 0.28f))
                         )
                     }
                     VoiceAvatarState.THINKING -> {
@@ -670,7 +679,7 @@ private fun AnimatedFemaleAvatarStage(
                                 .border(
                                     width = 3.dp,
                                     brush = Brush.sweepGradient(
-                                        listOf(Color(0xFF22D3EE), Color(0xFFFBBF24), Color.Transparent)
+                                        listOf(AuroraTeal, GoldShimmer, Color.Transparent)
                                     ),
                                     shape = CircleShape
                                 )
@@ -682,7 +691,7 @@ private fun AnimatedFemaleAvatarStage(
                                 .size(78.dp)
                                 .scale(ringScale * 0.96f)
                                 .clip(CircleShape)
-                                .background(Color(0xFF22D3EE).copy(alpha = 0.26f))
+                                .background(AuroraTeal.copy(alpha = 0.26f))
                         )
                     }
                     VoiceAvatarState.IDLE -> {
@@ -690,7 +699,7 @@ private fun AnimatedFemaleAvatarStage(
                             modifier = Modifier
                                 .size(76.dp)
                                 .clip(CircleShape)
-                                .border(1.5.dp, Color(0xFF22D3EE).copy(alpha = 0.45f), CircleShape)
+                                .border(1.5.dp, ChampagneGold.copy(alpha = 0.45f), CircleShape)
                         )
                     }
                 }
@@ -704,7 +713,7 @@ private fun AnimatedFemaleAvatarStage(
                     modifier = Modifier
                         .size(70.dp)
                         .clip(CircleShape)
-                        .border(2.dp, Color(0xFF22D3EE), CircleShape)
+                        .border(2.dp, GoldShimmer, CircleShape)
                 )
             }
 
@@ -715,7 +724,7 @@ private fun AnimatedFemaleAvatarStage(
                 Text(
                     text = "Ananya • AI Study Assistant",
                     style = MaterialTheme.typography.titleSmall,
-                    color = Color.White
+                    color = PearlWhite
                 )
                 Text(
                     text = when (avatarState) {
@@ -725,7 +734,7 @@ private fun AnimatedFemaleAvatarStage(
                         VoiceAvatarState.SPEAKING -> "Bol rahi hoon…"
                     },
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFCBD5E1)
+                    color = SilverMist
                 )
 
                 // Voice wave bar animation synced to SPEAKING / LISTENING / THINKING
@@ -735,7 +744,7 @@ private fun AnimatedFemaleAvatarStage(
                     modifier = Modifier.height(22.dp)
                 ) {
                     if (avatarState == VoiceAvatarState.SPEAKING || avatarState == VoiceAvatarState.LISTENING) {
-                        val barColor = if (avatarState == VoiceAvatarState.LISTENING) Color(0xFFEF4444) else Color(0xFF22D3EE)
+                        val barColor = if (avatarState == VoiceAvatarState.LISTENING) RoseCrimson else AuroraTeal
                         listOf(wave1, wave2, wave3, wave4, wave2).forEach { factor ->
                             Box(
                                 modifier = Modifier
@@ -763,10 +772,10 @@ private fun AnimatedFemaleAvatarStage(
                                     Icon(
                                         imageVector = Icons.Rounded.Stop,
                                         contentDescription = "Stop speaking",
-                                        tint = Color.White,
+                                        tint = PearlWhite,
                                         modifier = Modifier.size(12.dp)
                                     )
-                                    Text("Stop", style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                    Text("Stop", style = MaterialTheme.typography.labelSmall, color = PearlWhite)
                                 }
                             }
                         }
@@ -774,15 +783,15 @@ private fun AnimatedFemaleAvatarStage(
                         CircularProgressIndicator(
                             modifier = Modifier.size(16.dp),
                             strokeWidth = 2.dp,
-                            color = Color(0xFFFBBF24)
+                            color = GoldShimmer
                         )
                         Spacer(modifier = Modifier.width(4.dp))
-                        Text("Processing with Gemini…", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
+                        Text("Processing with Gemini…", style = MaterialTheme.typography.labelSmall, color = GoldShimmer)
                     } else {
                         Text(
                             text = "Hindi • Hinglish • English",
                             style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF22D3EE)
+                            color = AuroraTeal
                         )
                     }
                 }

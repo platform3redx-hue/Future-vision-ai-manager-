@@ -1,6 +1,5 @@
 package com.example.ui.theme
 
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
@@ -10,68 +9,74 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 
+private val DarkColorScheme = darkColorScheme(
+    primary = ChampagneGold,
+    onPrimary = GoldInkDark,
+    primaryContainer = GoldGlowContainer,
+    onPrimaryContainer = GoldInkLight,
+    secondary = AuroraTeal,
+    onSecondary = AuroraInkDark,
+    secondaryContainer = AuroraContainerDark,
+    onSecondaryContainer = AuroraInkLight,
+    tertiary = EmeraldLuxe,
+    onTertiary = EmeraldInkDark,
+    tertiaryContainer = EmeraldContainerDark,
+    onTertiaryContainer = EmeraldInkLight,
+    background = MidnightVelvet,
+    onBackground = PearlWhite,
+    surface = RoyalSlateGlass,
+    onSurface = PearlWhite,
+    surfaceVariant = ElevatedIndigo,
+    onSurfaceVariant = SilverMist,
+    surfaceContainerLowest = VelvetAbyss,
+    surfaceContainerLow = MidnightVelvet,
+    surfaceContainer = RoyalSlateGlass,
+    surfaceContainerHigh = ElevatedIndigo,
+    surfaceContainerHighest = Color(0xFF243462),
+    outline = LuminousBorder,
+    outlineVariant = Color(0xFF253459),
+    error = RoseCrimson,
+    onError = RoseInkDark,
+    errorContainer = RoseContainerDark,
+    onErrorContainer = RoseInkLight
+)
+
 private val LightColorScheme = lightColorScheme(
-    primary = ElectricCyan,
+    primary = RoyalGoldLight,
     onPrimary = Color.White,
-    primaryContainer = CyanContainerLight,
-    onPrimaryContainer = MidnightNavy,
-    secondary = WarmAmber,
+    primaryContainer = GoldContainerLight,
+    onPrimaryContainer = Color(0xFF2E1B00),
+    secondary = DeepAuroraTeal,
     onSecondary = Color.White,
-    secondaryContainer = AmberContainerLight,
-    onSecondaryContainer = Color(0xFF451A03),
-    tertiary = EmeraldVerified,
+    secondaryContainer = AuroraContainerLight,
+    onSecondaryContainer = Color(0xFF042F2E),
+    tertiary = EmeraldDeep,
     onTertiary = Color.White,
     tertiaryContainer = EmeraldContainerLight,
     onTertiaryContainer = Color(0xFF064E3B),
-    background = CoolAlabaster,
-    onBackground = InkPrimary,
-    surface = CrispWhite,
-    onSurface = InkPrimary,
-    surfaceVariant = SoftIceContainer,
-    onSurfaceVariant = InkSecondary,
-    outline = SubtleBorderLight,
-    error = CrimsonError,
+    background = WarmIvory,
+    onBackground = InkPrimaryLight,
+    surface = IvorySurface,
+    onSurface = InkPrimaryLight,
+    surfaceVariant = WarmStoneVariant,
+    onSurfaceVariant = InkSecondaryLight,
+    outline = WarmBorderLight,
+    error = RoseCrimsonDeep,
     onError = Color.White,
-    errorContainer = CrimsonContainerLight,
-    onErrorContainer = Color(0xFF7F1D1D)
-)
-
-private val DarkColorScheme = darkColorScheme(
-    primary = LuminousCyan,
-    onPrimary = MidnightNavy,
-    primaryContainer = CyanContainerDark,
-    onPrimaryContainer = CyanContainerLight,
-    secondary = BrightAmber,
-    onSecondary = Color(0xFF271500),
-    secondaryContainer = AmberContainerDark,
-    onSecondaryContainer = AmberContainerLight,
-    tertiary = EmeraldBright,
-    onTertiary = Color(0xFF022C22),
-    tertiaryContainer = EmeraldContainerDark,
-    onTertiaryContainer = EmeraldContainerLight,
-    background = DeepObsidian,
-    onBackground = LightInkPrimary,
-    surface = SlateSurfaceDark,
-    onSurface = LightInkPrimary,
-    surfaceVariant = SlateContainerDark,
-    onSurfaceVariant = LightInkSecondary,
-    outline = SlateOutlineDark,
-    error = CrimsonLight,
-    onError = Color(0xFF450A0A),
-    errorContainer = CrimsonContainerDark,
-    onErrorContainer = CrimsonContainerLight
+    errorContainer = RoseContainerLight,
+    onErrorContainer = Color(0xFF881337)
 )
 
 val AppShapes = Shapes(
-    small = RoundedCornerShape(10.dp),
-    medium = RoundedCornerShape(16.dp),
-    large = RoundedCornerShape(22.dp),
-    extraLarge = RoundedCornerShape(28.dp)
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(18.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(30.dp)
 )
 
 @Composable
 fun FutureVisionTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    darkTheme: Boolean = true,
     content: @Composable () -> Unit
 ) {
     val colorScheme = if (darkTheme) DarkColorScheme else LightColorScheme

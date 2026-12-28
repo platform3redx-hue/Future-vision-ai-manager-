@@ -1,8 +1,10 @@
 package com.example.ui.components
 
 import android.graphics.BitmapFactory
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -17,10 +19,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Quiz
@@ -83,6 +91,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.material3.minimumInteractiveComponentSize
 import com.example.R
 import com.example.model.ContentType
 import com.example.model.EphemeralDraft
@@ -90,12 +99,16 @@ import com.example.model.GalleryMediaKind
 import com.example.model.GalleryPhotoSendMode
 import com.example.model.GeneratedPoster
 import com.example.model.McqItem
+import com.example.model.NotesBatchProgress
+import com.example.model.NotesBatchRecord
 import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
 import com.example.model.PosterErrorInfo
 import com.example.model.PosterImageModel
 import com.example.model.PublishReceipt
 import com.example.model.QuizDifficulty
+import com.example.model.QuizItemSendStatus
+import com.example.model.QuizPublishMode
 import com.example.model.QuizSourceImage
 import com.example.model.SelectedGalleryMedia
 import com.example.viewmodel.ComposerFormState
@@ -110,8 +123,9 @@ fun ComposeStageCard(
     isGeneratingPoster: Boolean,
     isEnhancingPoster: Boolean,
     posterErrorInfo: PosterErrorInfo?,
-    quizSourceImage: QuizSourceImage?,
+    quizSourceImages: List<QuizSourceImage>,
     isLoadingSourceImage: Boolean,
+    sourceImageLoadProgress: String?,
     sourceImageError: String?,
     selectedGalleryMedia: SelectedGalleryMedia?,
     isLoadingGalleryMedia: Boolean,
@@ -130,8 +144,10 @@ fun ComposeStageCard(
     onDownloadPosterClick: (GeneratedPoster) -> Unit,
     onApprovePosterClick: () -> Unit,
     onRemovePosterClick: () -> Unit,
-    onPickQuizImageClick: () -> Unit,
-    onRemoveQuizImageClick: () -> Unit,
+    onPickQuizImagesGalleryClick: () -> Unit,
+    onPickQuizImagesFolderClick: () -> Unit,
+    onRemoveQuizImageByIdClick: (String) -> Unit,
+    onClearAllQuizImagesClick: () -> Unit,
     onPickGalleryMediaClick: () -> Unit,
     onRemoveGalleryMediaClick: () -> Unit,
     onGalleryCaptionChange: (String) -> Unit,
@@ -162,10 +178,11 @@ fun ComposeStageCard(
         )
     }
 
-    ElevatedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp)
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = false)
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
@@ -269,7 +286,7 @@ fun ComposeStageCard(
                     Text(
                         when {
                             form.contentType == ContentType.NOTICE -> "Notice Topic & Key Details"
-                            quizSourceImage != null -> "Extra Focus Instructions (Optional)"
+                            quizSourceImages.isNotEmpty() -> "Extra Focus Instructions (Optional)"
                             else -> "MCQ Subject & Focus Areas"
                         }
                     )
@@ -278,7 +295,7 @@ fun ComposeStageCard(
                     Text(
                         when {
                             form.contentType == ContentType.NOTICE -> "e.g., Tomorrow's Physics lecture moved to Auditorium B at 10:30 AM"
-                            quizSourceImage != null -> "e.g., Focus on formulas or definitions highlighted in the photo"
+                            quizSourceImages.isNotEmpty() -> "e.g., Focus on formulas or definitions across all notes pages"
                             else -> "e.g., Python decorators, generators, and time complexity"
                         }
                     )
@@ -420,11 +437,14 @@ fun ComposeStageCard(
                 }
 
                 ImageToMcqUploadPanel(
-                    sourceImage = quizSourceImage,
+                    sourceImages = quizSourceImages,
                     isLoading = isLoadingSourceImage,
+                    loadProgressLabel = sourceImageLoadProgress,
                     errorMessage = sourceImageError,
-                    onPickImageClick = onPickQuizImageClick,
-                    onRemoveImageClick = onRemoveQuizImageClick
+                    onPickGalleryClick = onPickQuizImagesGalleryClick,
+                    onPickFolderClick = onPickQuizImagesFolderClick,
+                    onRemoveImageById = onRemoveQuizImageByIdClick,
+                    onClearAllClick = onClearAllQuizImagesClick
                 )
             }
 
@@ -470,7 +490,7 @@ fun ComposeStageCard(
                 Text(
                     text = when {
                         form.contentType == ContentType.NOTICE -> "Generate Temporary Notice"
-                        quizSourceImage != null -> "Extract & Generate ${form.quizQuestionCount} MCQ(s)"
+                        quizSourceImages.isNotEmpty() -> "Extract & Generate from ${quizSourceImages.size} Photo(s)"
                         else -> "Generate ${form.quizQuestionCount} Temporary MCQ(s)"
                     }
                 )
@@ -483,11 +503,14 @@ fun ComposeStageCard(
 @Composable
 fun GeneratingStageCard(
     contentType: ContentType,
+    batchProgress: NotesBatchProgress? = null,
     modifier: Modifier = Modifier
 ) {
-    ElevatedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = true)
     ) {
         Column(
             modifier = Modifier
@@ -501,9 +524,36 @@ fun GeneratingStageCard(
                 strokeWidth = 3.5.dp
             )
             Text(
-                text = "Drafting ${contentType.label} in RAM…",
+                text = if (batchProgress != null && batchProgress.totalBatches > 1) {
+                    "Processing Batch ${batchProgress.completedBatches.coerceAtMost(batchProgress.totalBatches)} of ${batchProgress.totalBatches}…"
+                } else {
+                    "Drafting ${contentType.label} in RAM…"
+                },
                 style = MaterialTheme.typography.titleLarge
             )
+            if (batchProgress != null) {
+                LinearProgressIndicator(
+                    progress = {
+                        (batchProgress.completedBatches.toFloat() / batchProgress.totalBatches.coerceAtLeast(1))
+                            .coerceIn(0.05f, 1f)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (batchProgress.currentBatchLabel.isNotBlank()) {
+                    Text(
+                        text = batchProgress.currentBatchLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                if (batchProgress.failedCount > 0) {
+                    Text(
+                        text = "${batchProgress.failedCount} batch(es) had an OCR error — you'll be able to retry them without losing extracted questions.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
             Text(
                 text = "Nothing is written to any database or cache. You will review and approve before publishing.",
                 style = MaterialTheme.typography.bodyMedium,
@@ -532,6 +582,9 @@ fun TemporaryPreviewCard(
     onUpdateNotice: ((NoticeDraft) -> NoticeDraft) -> Unit,
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
     onRemoveMcq: (Int) -> Unit,
+    onSelectQuizPublishMode: (QuizPublishMode) -> Unit = {},
+    onRetryQuizItem: (Int) -> Unit = {},
+    onRetryFailedBatch: (Int) -> Unit = {},
     onUpdateGalleryCaption: (String) -> Unit,
     onUpdateGalleryPhotoSendMode: (GalleryPhotoSendMode) -> Unit = {},
     dailyPosterCount: Int = 0,
@@ -608,12 +661,12 @@ fun TemporaryPreviewCard(
             }
             is EphemeralDraft.Quiz -> {
                 QuizPreviewEditor(
-                    topicTitle = draft.draft.topicTitle,
-                    extractedConcepts = draft.draft.extractedConcepts,
-                    items = draft.draft.items,
-                    publishedIndices = draft.publishedItemIndices,
+                    quizState = draft,
                     hasWebhookConfigured = hasWebhookConfigured,
+                    onSelectPublishMode = onSelectQuizPublishMode,
                     onScheduleQuiz = onScheduleQuiz,
+                    onRetryItem = onRetryQuizItem,
+                    onRetryFailedBatch = onRetryFailedBatch,
                     onUpdateMcq = onUpdateMcq,
                     onRemoveMcq = onRemoveMcq
                 )
@@ -712,8 +765,10 @@ private fun NoticePreviewEditor(
     val telegramText = notice.toTelegramMessageText()
     val overLimit = telegramText.length > 4096
 
-    ElevatedCard(
+    Surface(
         shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = false),
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1217,13 +1272,24 @@ fun PosterImagePreview(
 
 @Composable
 fun ImageToMcqUploadPanel(
-    sourceImage: QuizSourceImage?,
+    sourceImages: List<QuizSourceImage>,
     isLoading: Boolean,
+    loadProgressLabel: String? = null,
     errorMessage: String?,
-    onPickImageClick: () -> Unit,
-    onRemoveImageClick: () -> Unit,
+    onPickGalleryClick: () -> Unit,
+    onPickFolderClick: () -> Unit,
+    onRemoveImageById: (String) -> Unit,
+    onClearAllClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    var stripExpanded by remember { mutableStateOf(true) }
+    val totalCompressedBytes = remember(sourceImages) {
+        sourceImages.sumOf { it.imageBytes.size.toLong() }
+    }
+    val totalOriginalBytes = remember(sourceImages) {
+        sourceImages.sumOf { it.originalSizeBytes }
+    }
+
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -1246,68 +1312,190 @@ fun ImageToMcqUploadPanel(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Image to MCQ Pipeline (Optional)",
+                        text = "Unlimited Notes Photos to MCQ",
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
-                        text = "Upload JPEG/PNG notes, textbook pages, or slides. AI Vision extracts concepts and drafts Quiz Polls.",
+                        text = "Add unlimited JPEG/PNG/WebP pages across picks. Auto-resized <= 1600px & batched safely (4/batch).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
 
-            if (sourceImage != null) {
-                val bitmap = remember(sourceImage) {
-                    try {
-                        BitmapFactory.decodeByteArray(
-                            sourceImage.imageBytes,
-                            0,
-                            sourceImage.imageBytes.size
-                        )?.asImageBitmap()
-                    } catch (_: Exception) {
-                        null
-                    }
-                }
+            if (sourceImages.isNotEmpty()) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(10.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (bitmap != null) {
-                            Image(
-                                bitmap = bitmap,
-                                contentDescription = "Selected quiz source image preview",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier
-                                    .size(64.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .testTag("quiz_source_image_preview")
-                            )
-                        }
-                        Column(
-                            modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = sourceImage.displayName,
-                                style = MaterialTheme.typography.labelLarge,
-                                maxLines = 1
-                            )
-                            Text(
-                                text = "Ready in RAM • ${(sourceImage.imageBytes.size / 1024).coerceAtLeast(1)} KB (${sourceImage.mimeType.substringAfter('/').uppercase()})",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.tertiary
-                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "${sourceImages.size} photo(s) queued",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = buildString {
+                                        append("RAM: ${SelectedGalleryMedia.formatFileSize(totalCompressedBytes)}")
+                                        if (totalOriginalBytes > totalCompressedBytes + 1024L) {
+                                            append(" (from ${SelectedGalleryMedia.formatFileSize(totalOriginalBytes)})")
+                                        }
+                                        val batches = (sourceImages.size + 3) / 4
+                                        append(" • $batches batch(es)")
+                                    },
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { stripExpanded = !stripExpanded },
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("toggle_notes_thumbnails_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (stripExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                        contentDescription = if (stripExpanded) "Collapse thumbnails" else "Expand thumbnails",
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(2.dp))
+                                    Text(if (stripExpanded) "Hide" else "Show")
+                                }
+                                TextButton(
+                                    onClick = onClearAllClick,
+                                    enabled = !isLoading,
+                                    colors = ButtonDefaults.textButtonColors(
+                                        contentColor = MaterialTheme.colorScheme.error
+                                    ),
+                                    modifier = Modifier
+                                        .height(48.dp)
+                                        .testTag("clear_all_quiz_images_button")
+                                ) {
+                                    Text("Clear All")
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(visible = stripExpanded) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("quiz_notes_thumbnail_strip")
+                            ) {
+                                itemsIndexed(
+                                    items = sourceImages,
+                                    key = { _, img -> img.id }
+                                ) { idx, img ->
+                                    val thumbBitmap = remember(img.id) {
+                                        try {
+                                            val opts = BitmapFactory.Options().apply {
+                                                inSampleSize = 4
+                                            }
+                                            BitmapFactory.decodeByteArray(
+                                                img.imageBytes,
+                                                0,
+                                                img.imageBytes.size,
+                                                opts
+                                            )?.asImageBitmap()
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                    }
+                                    Box(
+                                        modifier = Modifier.size(82.dp)
+                                    ) {
+                                        if (thumbBitmap != null) {
+                                            Image(
+                                                bitmap = thumbBitmap,
+                                                contentDescription = "Notes photo ${idx + 1}: ${img.displayName}",
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .size(76.dp)
+                                                    .align(Alignment.BottomStart)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                            )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(76.dp)
+                                                    .align(Alignment.BottomStart)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Image,
+                                                    contentDescription = null,
+                                                    modifier = Modifier.size(20.dp)
+                                                )
+                                            }
+                                        }
+
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.scrim.copy(alpha = 0.72f),
+                                            modifier = Modifier
+                                                .align(Alignment.BottomStart)
+                                                .padding(4.dp)
+                                        ) {
+                                            Text(
+                                                text = "#${idx + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .minimumInteractiveComponentSize()
+                                                .size(24.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.errorContainer)
+                                                .clickable(enabled = !isLoading) {
+                                                    onRemoveImageById(img.id)
+                                                }
+                                                .testTag("remove_quiz_image_$idx"),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Remove photo ${idx + 1}",
+                                                tint = MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                }
+            }
+
+            if (isLoading) {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    Text(
+                        text = loadProgressLabel ?: "Compressing photos safely in RAM…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
 
@@ -1316,49 +1504,37 @@ fun ImageToMcqUploadPanel(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 OutlinedButton(
-                    onClick = onPickImageClick,
+                    onClick = onPickGalleryClick,
                     enabled = !isLoading,
                     modifier = Modifier
                         .weight(1f)
                         .height(48.dp)
                         .testTag("upload_quiz_image_button")
                 ) {
-                    if (isLoading) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("Loading Image…")
-                    } else {
-                        Icon(
-                            imageVector = Icons.Rounded.Image,
-                            contentDescription = null,
-                            modifier = Modifier.size(17.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(if (sourceImage == null) "Upload Image (JPEG/PNG)" else "Change Image")
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (sourceImages.isEmpty()) "Add Photos" else "Add More", maxLines = 1)
                 }
 
-                if (sourceImage != null && !isLoading) {
-                    TextButton(
-                        onClick = onRemoveImageClick,
-                        colors = ButtonDefaults.textButtonColors(
-                            contentColor = MaterialTheme.colorScheme.error
-                        ),
-                        modifier = Modifier
-                            .height(48.dp)
-                            .testTag("remove_quiz_image_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Remove selected image",
-                            modifier = Modifier.size(17.dp)
-                        )
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text("Remove")
-                    }
+                OutlinedButton(
+                    onClick = onPickFolderClick,
+                    enabled = !isLoading,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("upload_quiz_folder_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Files / Folder", maxLines = 1)
                 }
             }
 
@@ -1392,18 +1568,130 @@ fun ImageToMcqUploadPanel(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun QuizPreviewEditor(
-    topicTitle: String,
-    extractedConcepts: String = "",
-    items: List<McqItem>,
-    publishedIndices: Set<Int>,
+    quizState: EphemeralDraft.Quiz,
     hasWebhookConfigured: Boolean = false,
+    onSelectPublishMode: (QuizPublishMode) -> Unit,
     onScheduleQuiz: ((Long, Boolean) -> Unit)? = null,
+    onRetryItem: (Int) -> Unit,
+    onRetryFailedBatch: (Int) -> Unit,
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
     onRemoveMcq: (Int) -> Unit
 ) {
+    val topicTitle = quizState.draft.topicTitle
+    val extractedConcepts = quizState.draft.extractedConcepts
+    val items = quizState.draft.items
+    val publishedIndices = quizState.publishedItemIndices
+
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // Telegram Publish Mode selector (Polls vs Formatted Text vs Polls + Answer Key)
+        Surface(
+            shape = MaterialTheme.shapes.small,
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = "Telegram Upload Format",
+                    style = MaterialTheme.typography.labelLarge
+                )
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    QuizPublishMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = quizState.publishMode == mode,
+                            onClick = { onSelectPublishMode(mode) },
+                            label = { Text(mode.label, maxLines = 1) },
+                            modifier = Modifier.testTag("quiz_mode_${mode.name.lowercase()}")
+                        )
+                    }
+                }
+                Text(
+                    text = quizState.publishMode.shortHint,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // Failed OCR Batch retry panel (partial batch resilience)
+        if (quizState.failedBatches.isNotEmpty()) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "${quizState.failedBatches.size} Photo Batch(es) Failed OCR",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    Text(
+                        text = "Your other questions are ready below. Retry failed batch(es) to merge them in.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer
+                    )
+                    quizState.failedBatches.forEach { batch ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Batch ${batch.batchIndex + 1} (${batch.images.size} photo(s))",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = batch.errorMessage.take(120),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { onRetryFailedBatch(batch.batchIndex) },
+                                enabled = !quizState.isRetryingBatch,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("retry_failed_batch_${batch.batchIndex}")
+                            ) {
+                                if (quizState.isRetryingBatch) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Retry")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         if (onScheduleQuiz != null) {
             InlineScheduleControl(
                 sectionLabel = "MCQ Quiz",
@@ -1426,7 +1714,8 @@ private fun QuizPreviewEditor(
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Poll,
@@ -1435,11 +1724,12 @@ private fun QuizPreviewEditor(
                     )
                     Text(
                         text = topicTitle,
-                        style = MaterialTheme.typography.titleMedium
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 2
                     )
                 }
                 Text(
-                    text = "${items.size} Quiz Poll(s)",
+                    text = "${items.size} MCQ(s)",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -1484,7 +1774,16 @@ private fun QuizPreviewEditor(
         }
 
         items.forEachIndexed { qIndex, item ->
-            val alreadyPosted = qIndex in publishedIndices
+            val status = quizState.statusOf(qIndex)
+            val alreadyPosted = status == QuizItemSendStatus.SENT || qIndex in publishedIndices
+            val itemErr = quizState.itemErrors[qIndex].orEmpty()
+            val (badgeBg, badgeFg) = when (status) {
+                QuizItemSendStatus.SENT -> MaterialTheme.colorScheme.tertiaryContainer to MaterialTheme.colorScheme.onTertiaryContainer
+                QuizItemSendStatus.FAILED -> MaterialTheme.colorScheme.errorContainer to MaterialTheme.colorScheme.onErrorContainer
+                QuizItemSendStatus.SENDING -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
+                QuizItemSendStatus.PENDING -> MaterialTheme.colorScheme.surfaceVariant to MaterialTheme.colorScheme.onSurfaceVariant
+            }
+
             ElevatedCard(
                 shape = MaterialTheme.shapes.large,
                 modifier = Modifier.fillMaxWidth()
@@ -1506,18 +1805,17 @@ private fun QuizPreviewEditor(
                                 text = "Question ${qIndex + 1}",
                                 style = MaterialTheme.typography.titleMedium
                             )
-                            if (alreadyPosted) {
-                                Surface(
-                                    shape = RoundedCornerShape(50),
-                                    color = MaterialTheme.colorScheme.tertiaryContainer
-                                ) {
-                                    Text(
-                                        text = "Posted",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onTertiaryContainer,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                    )
-                                }
+                            Surface(
+                                shape = RoundedCornerShape(50),
+                                color = badgeBg,
+                                modifier = Modifier.testTag("mcq_status_badge_$qIndex")
+                            ) {
+                                Text(
+                                    text = status.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = badgeFg,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
                             }
                         }
 
@@ -1541,6 +1839,35 @@ private fun QuizPreviewEditor(
                                         contentDescription = stringResource(R.string.cd_remove_question)
                                     )
                                 }
+                            }
+                        }
+                    }
+
+                    if (status == QuizItemSendStatus.FAILED) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = itemErr.ifBlank { "Upload failed." },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { onRetryItem(qIndex) },
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("retry_mcq_item_$qIndex")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Refresh,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Retry")
                             }
                         }
                     }
@@ -1632,7 +1959,11 @@ fun AdminApprovalCard(
         } else {
             "1 Permanent Telegram Notice Message"
         }
-        is EphemeralDraft.Quiz -> "${draft.draft.items.size} Permanent Telegram Quiz Poll(s)"
+        is EphemeralDraft.Quiz -> when (draft.publishMode) {
+            QuizPublishMode.NATIVE_POLLS -> "${draft.draft.items.size} Permanent Telegram Quiz Poll(s)"
+            QuizPublishMode.FORMATTED_MESSAGES -> "${draft.draft.items.size} MCQ(s) as Formatted Message(s)"
+            QuizPublishMode.POLLS_AND_KEY -> "${draft.draft.items.size} Quiz Poll(s) + Answer Key"
+        }
         is EphemeralDraft.GalleryMedia -> if (draft.draft.media.kind == GalleryMediaKind.VIDEO) {
             "1 Telegram Video (sendVideo)"
         } else {
@@ -1640,9 +1971,11 @@ fun AdminApprovalCard(
         }
     }
 
-    ElevatedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+        border = premiumGlassBorder(accentGold = true)
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
@@ -1726,7 +2059,7 @@ fun AdminApprovalCard(
                 }
             }
 
-            if (draft is EphemeralDraft.Quiz) {
+            if (draft is EphemeralDraft.Quiz && draft.publishMode != QuizPublishMode.FORMATTED_MESSAGES) {
                 Surface(
                     shape = MaterialTheme.shapes.medium,
                     color = MaterialTheme.colorScheme.tertiaryContainer,
@@ -1854,9 +2187,11 @@ fun PublishingStageCard(
     modifier: Modifier = Modifier
 ) {
     val percent = uploadProgress?.let { (it * 100f).roundToInt().coerceIn(0, 100) }
-    ElevatedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = true)
     ) {
         Column(
             modifier = Modifier
@@ -1925,9 +2260,11 @@ fun PublishFailedCard(
         null
     }
 
-    ElevatedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
     ) {
         Column(
             modifier = Modifier.padding(18.dp),
@@ -2048,9 +2385,11 @@ fun PublishedClearedCard(
     onOpenCheckDetails: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
-    ElevatedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = MaterialTheme.shapes.large
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.50f))
     ) {
         Column(
             modifier = Modifier

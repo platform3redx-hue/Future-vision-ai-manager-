@@ -112,7 +112,9 @@ data class GeneratedPoster(
 data class QuizSourceImage(
     val imageBytes: ByteArray,
     val mimeType: String = "image/jpeg",
-    val displayName: String = "Selected image"
+    val displayName: String = "Selected image",
+    val id: String = java.util.UUID.randomUUID().toString(),
+    val originalSizeBytes: Long = imageBytes.size.toLong()
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -129,6 +131,41 @@ data class QuizSourceImage(
         return result
     }
 }
+
+enum class QuizPublishMode(val label: String, val shortHint: String) {
+    NATIVE_POLLS("Quiz Polls", "Interactive Telegram polls (tracks student names)"),
+    FORMATTED_MESSAGES("Formatted Text", "Numbered MCQ messages split safely <= 4096 chars"),
+    POLLS_AND_KEY("Polls + Answer Key", "Interactive polls plus a clean numbered answer-key message")
+}
+
+enum class QuizItemSendStatus(val label: String) {
+    PENDING("Pending"),
+    SENDING("Sending"),
+    SENT("Sent"),
+    FAILED("Failed")
+}
+
+enum class NotesBatchStatus(val label: String) {
+    PENDING("Pending"),
+    PROCESSING("Processing"),
+    DONE("Done"),
+    FAILED("Failed")
+}
+
+data class NotesBatchRecord(
+    val batchIndex: Int,
+    val images: List<QuizSourceImage>,
+    val status: NotesBatchStatus = NotesBatchStatus.PENDING,
+    val extractedCount: Int = 0,
+    val errorMessage: String = ""
+)
+
+data class NotesBatchProgress(
+    val completedBatches: Int,
+    val totalBatches: Int,
+    val currentBatchLabel: String = "",
+    val failedCount: Int = 0
+)
 
 enum class GalleryMediaKind(val label: String, val maxBytes: Long, val maxLabel: String) {
     PHOTO("Photo", 100L * 1024L * 1024L, "100 MB"),
@@ -272,8 +309,21 @@ sealed interface EphemeralDraft {
     data class Notice(val draft: NoticeDraft) : EphemeralDraft
     data class Quiz(
         val draft: QuizDraft,
-        val publishedItemIndices: Set<Int> = emptySet()
-    ) : EphemeralDraft
+        val publishedItemIndices: Set<Int> = emptySet(),
+        val publishMode: QuizPublishMode = QuizPublishMode.NATIVE_POLLS,
+        val itemStatuses: Map<Int, QuizItemSendStatus> = emptyMap(),
+        val itemErrors: Map<Int, String> = emptyMap(),
+        val failedBatches: List<NotesBatchRecord> = emptyList(),
+        val isRetryingBatch: Boolean = false
+    ) : EphemeralDraft {
+        fun statusOf(index: Int): QuizItemSendStatus = when {
+            index in publishedItemIndices -> QuizItemSendStatus.SENT
+            else -> itemStatuses[index] ?: QuizItemSendStatus.PENDING
+        }
+
+        val failedItemIndices: Set<Int>
+            get() = itemStatuses.filterValues { it == QuizItemSendStatus.FAILED }.keys - publishedItemIndices
+    }
     data class GalleryMedia(val draft: GalleryMediaDraft) : EphemeralDraft
 }
 
@@ -288,7 +338,10 @@ data class PublishReceipt(
 
 sealed interface WorkflowStage {
     data object Compose : WorkflowStage
-    data class Generating(val contentType: ContentType) : WorkflowStage
+    data class Generating(
+        val contentType: ContentType,
+        val batchProgress: NotesBatchProgress? = null
+    ) : WorkflowStage
     data class TemporaryPreview(val draft: EphemeralDraft) : WorkflowStage
     data class AdminApproval(
         val draft: EphemeralDraft,

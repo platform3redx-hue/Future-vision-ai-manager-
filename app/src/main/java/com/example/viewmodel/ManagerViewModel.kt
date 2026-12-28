@@ -65,11 +65,20 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import com.example.data.McqJsonParser
+import com.example.data.TelegramApiException
+import com.example.data.TelegramMessageFormatter
+import com.example.model.NotesBatchProgress
+import com.example.model.NotesBatchRecord
+import com.example.model.NotesBatchStatus
+import com.example.model.QuizItemSendStatus
+import com.example.model.QuizPublishMode
 import org.json.JSONObject
 import java.util.UUID
 
 private const val TAG = "ManagerViewModel"
-private const val POLL_PUBLISH_SPACING_MS = 1_500L
+private const val POLL_PUBLISH_SPACING_MS = 220L
+private const val MESSAGE_CHUNK_SPACING_MS = 150L
 
 data class ComposerFormState(
     val contentType: ContentType = ContentType.NOTICE,
@@ -87,7 +96,8 @@ data class ComposerFormState(
     val posterPrompt: String = "",
     val selectedPosterModel: PosterImageModel = PosterImageModel.GEMINI_3_1_FLASH_IMAGE,
     val galleryCaption: String = "",
-    val galleryPhotoSendMode: GalleryPhotoSendMode = GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO
+    val galleryPhotoSendMode: GalleryPhotoSendMode = GalleryPhotoSendMode.AUTO_COMPRESS_PHOTO,
+    val quizPublishMode: QuizPublishMode = QuizPublishMode.NATIVE_POLLS
 )
 
 sealed interface ChannelCheckState {
@@ -231,11 +241,14 @@ class ManagerViewModel(
     private val _posterError = MutableStateFlow<PosterErrorInfo?>(null)
     val posterError: StateFlow<PosterErrorInfo?> = _posterError.asStateFlow()
 
-    private val _quizSourceImage = MutableStateFlow<QuizSourceImage?>(null)
-    val quizSourceImage: StateFlow<QuizSourceImage?> = _quizSourceImage.asStateFlow()
+    private val _quizSourceImages = MutableStateFlow<List<QuizSourceImage>>(emptyList())
+    val quizSourceImages: StateFlow<List<QuizSourceImage>> = _quizSourceImages.asStateFlow()
 
     private val _isLoadingSourceImage = MutableStateFlow(false)
     val isLoadingSourceImage: StateFlow<Boolean> = _isLoadingSourceImage.asStateFlow()
+
+    private val _sourceImageLoadProgress = MutableStateFlow<String?>(null)
+    val sourceImageLoadProgress: StateFlow<String?> = _sourceImageLoadProgress.asStateFlow()
 
     private val _sourceImageError = MutableStateFlow<String?>(null)
     val sourceImageError: StateFlow<String?> = _sourceImageError.asStateFlow()
@@ -489,6 +502,24 @@ class ManagerViewModel(
 
     fun updateQuizQuestionCount(count: Int) {
         _formState.update { it.copy(quizQuestionCount = AiContentRepository.clampQuizCount(count)) }
+    }
+
+    fun selectQuizPublishMode(mode: QuizPublishMode) {
+        _formState.update { it.copy(quizPublishMode = mode) }
+        val stage = _workflowStage.value
+        val quiz = when (stage) {
+            is WorkflowStage.TemporaryPreview -> stage.draft as? EphemeralDraft.Quiz
+            is WorkflowStage.AdminApproval -> stage.draft as? EphemeralDraft.Quiz
+            is WorkflowStage.PublishFailed -> stage.draft as? EphemeralDraft.Quiz
+            else -> null
+        } ?: return
+        val updated = quiz.copy(publishMode = mode)
+        _workflowStage.value = when (stage) {
+            is WorkflowStage.TemporaryPreview -> WorkflowStage.TemporaryPreview(updated)
+            is WorkflowStage.AdminApproval -> stage.copy(draft = updated)
+            is WorkflowStage.PublishFailed -> stage.copy(draft = updated)
+            else -> stage
+        }
     }
 
     fun updateTargetChatId(chatId: String) {
@@ -821,30 +852,63 @@ class ManagerViewModel(
         _toastMessage.value = message
     }
 
-    fun attachQuizSourceImage(uri: Uri) {
-        if (_isLoadingSourceImage.value) return
+    /**
+     * Appends unlimited notes photos across multiple picks (gallery or files/folder)
+     * with streaming client-side compression to max 1600px JPEG so RAM stays safe.
+     */
+    fun attachQuizSourceImages(uris: List<Uri>) {
+        if (uris.isEmpty() || _isLoadingSourceImage.value) return
         _isLoadingSourceImage.value = true
         _sourceImageError.value = null
         _generationError.value = null
 
         viewModelScope.launch {
-            ImageCompressionHelper.loadQuizSourceImage(getApplication(), uri)
-                .onSuccess { source ->
-                    _quizSourceImage.value = source
-                    _sourceImageError.value = null
-                }
-                .onFailure { err ->
-                    _sourceImageError.value = err.localizedMessage
-                        ?: "Could not load selected image."
-                }
+            val loaded = mutableListOf<QuizSourceImage>()
+            var failedCount = 0
+            var firstFailureMsg: String? = null
+            uris.forEachIndexed { index, uri ->
+                _sourceImageLoadProgress.value = "Compressing photo ${index + 1} of ${uris.size}…"
+                ImageCompressionHelper.loadQuizSourceImage(getApplication(), uri)
+                    .onSuccess { source ->
+                        loaded.add(source)
+                    }
+                    .onFailure { err ->
+                        failedCount++
+                        if (firstFailureMsg == null) {
+                            firstFailureMsg = err.localizedMessage ?: "Skipped unreadable photo."
+                        }
+                    }
+            }
+            if (loaded.isNotEmpty()) {
+                _quizSourceImages.update { existing -> existing + loaded }
+            }
+            _sourceImageError.value = when {
+                failedCount > 0 && loaded.isNotEmpty() ->
+                    "Added ${loaded.size} photo(s). Skipped $failedCount unreadable file(s): ${firstFailureMsg.orEmpty()}"
+                failedCount > 0 ->
+                    firstFailureMsg ?: "Could not load selected image(s)."
+                else -> null
+            }
+            _sourceImageLoadProgress.value = null
             _isLoadingSourceImage.value = false
         }
     }
 
-    fun removeQuizSourceImage() {
-        _quizSourceImage.value = null
+    fun attachQuizSourceImage(uri: Uri) = attachQuizSourceImages(listOf(uri))
+
+    fun removeQuizSourceImageById(imageId: String) {
+        _quizSourceImages.update { list -> list.filterNot { it.id == imageId } }
+        if (_quizSourceImages.value.isEmpty()) {
+            _sourceImageError.value = null
+        }
+    }
+
+    fun clearAllQuizSourceImages() {
+        _quizSourceImages.value = emptyList()
         _sourceImageError.value = null
     }
+
+    fun removeQuizSourceImage() = clearAllQuizSourceImages()
 
     fun generateDraft() {
         val currentForm = _formState.value
@@ -852,15 +916,15 @@ class ManagerViewModel(
             proceedGalleryToPreview()
             return
         }
-        val activeSourceImage = if (currentForm.contentType == ContentType.MCQ_QUIZ) {
-            _quizSourceImage.value
+        val activeSourceImages = if (currentForm.contentType == ContentType.MCQ_QUIZ) {
+            _quizSourceImages.value
         } else {
-            null
+            emptyList()
         }
 
-        if (currentForm.topicPrompt.isBlank() && activeSourceImage == null) {
+        if (currentForm.topicPrompt.isBlank() && activeSourceImages.isEmpty()) {
             _generationError.value = if (currentForm.contentType == ContentType.MCQ_QUIZ) {
-                "Enter a quiz topic or upload an image (JPEG/PNG) for AI Vision extraction."
+                "Enter a quiz topic or upload one or more notes photos (JPEG/PNG/WebP) for AI Vision extraction."
             } else {
                 "Please enter a topic or instructions for AI generation."
             }
@@ -874,6 +938,7 @@ class ManagerViewModel(
 
         viewModelScope.launch {
             try {
+                val s = _studioSettings.value
                 val draft: EphemeralDraft = when (currentForm.contentType) {
                     ContentType.NOTICE -> {
                         val notice = aiRepository.generateNotice(
@@ -881,8 +946,6 @@ class ManagerViewModel(
                             category = currentForm.noticeCategory,
                             audience = currentForm.audience
                         )
-                        // Attach already-generated poster, or generate one if user supplied a poster prompt
-                        val s = _studioSettings.value
                         val attachedPoster = _composerPoster.value ?: if (currentForm.posterPrompt.isNotBlank()) {
                             try {
                                 val generated = aiRepository.generatePoster(
@@ -917,21 +980,41 @@ class ManagerViewModel(
                         EphemeralDraft.Notice(notice.copy(poster = attachedPoster))
                     }
                     ContentType.MCQ_QUIZ -> {
-                        val quiz = if (activeSourceImage != null) {
-                            aiRepository.generateQuizFromImage(
-                                sourceImage = activeSourceImage,
+                        if (activeSourceImages.isNotEmpty()) {
+                            val batched = aiRepository.generateQuizFromImagesBatched(
+                                allImages = activeSourceImages,
                                 optionalFocusPrompt = currentForm.topicPrompt,
                                 difficulty = currentForm.quizDifficulty,
-                                questionCount = currentForm.quizQuestionCount
+                                totalQuestionCount = currentForm.quizQuestionCount,
+                                extraGeminiKeys = s.extraGeminiKeys,
+                                onProgress = { progress ->
+                                    _workflowStage.value = WorkflowStage.Generating(
+                                        contentType = ContentType.MCQ_QUIZ,
+                                        batchProgress = progress
+                                    )
+                                }
+                            )
+                            if (batched.failedBatches.isNotEmpty()) {
+                                _toastMessage.value = "Generated ${batched.draft.items.size} MCQs (${batched.failedBatches.size} batch(es) need retry)."
+                            }
+                            EphemeralDraft.Quiz(
+                                draft = batched.draft,
+                                publishMode = currentForm.quizPublishMode,
+                                failedBatches = batched.failedBatches
                             )
                         } else {
-                            aiRepository.generateQuiz(
+                            val quiz = aiRepository.generateQuiz(
                                 topic = currentForm.topicPrompt,
                                 difficulty = currentForm.quizDifficulty,
-                                questionCount = currentForm.quizQuestionCount
+                                questionCount = currentForm.quizQuestionCount,
+                                extraGeminiKeys = s.extraGeminiKeys
+                            )
+                            val numbered = quiz.copy(items = McqJsonParser.renumberQuestions(quiz.items))
+                            EphemeralDraft.Quiz(
+                                draft = numbered,
+                                publishMode = currentForm.quizPublishMode
                             )
                         }
-                        EphemeralDraft.Quiz(quiz)
                     }
                     ContentType.GALLERY_MEDIA -> {
                         val media = _selectedGalleryMedia.value
@@ -961,6 +1044,67 @@ class ManagerViewModel(
         }
     }
 
+    /**
+     * Retries only a failed OCR batch and cleanly merges/deduplicates its new questions
+     * into the existing Temporary Preview quiz without losing any prior edits.
+     */
+    fun retryFailedNotesBatch(batchIndex: Int) {
+        val stage = _workflowStage.value
+        val quizState = when (stage) {
+            is WorkflowStage.TemporaryPreview -> stage.draft as? EphemeralDraft.Quiz
+            else -> null
+        } ?: return
+        val targetBatch = quizState.failedBatches.firstOrNull { it.batchIndex == batchIndex } ?: return
+        if (quizState.isRetryingBatch) return
+
+        _workflowStage.value = WorkflowStage.TemporaryPreview(quizState.copy(isRetryingBatch = true))
+
+        viewModelScope.launch {
+            val form = _formState.value
+            val s = _studioSettings.value
+            try {
+                val recovered = aiRepository.generateQuizFromImageBatch(
+                    batchImages = targetBatch.images,
+                    optionalFocusPrompt = form.topicPrompt,
+                    difficulty = form.quizDifficulty,
+                    questionCount = 3.coerceAtMost(AiContentRepository.MAX_QUIZ_QUESTIONS),
+                    extraGeminiKeys = s.extraGeminiKeys
+                )
+                val currentStage = _workflowStage.value as? WorkflowStage.TemporaryPreview
+                val currentQuiz = currentStage?.draft as? EphemeralDraft.Quiz ?: return@launch
+                val merged = McqJsonParser.mergeAndDeduplicate(
+                    drafts = listOf(currentQuiz.draft, recovered),
+                    fallbackTitle = currentQuiz.draft.topicTitle,
+                    numberWise = true,
+                    maxTotal = null
+                )
+                val remainingFailed = currentQuiz.failedBatches.filterNot { it.batchIndex == batchIndex }
+                _workflowStage.value = WorkflowStage.TemporaryPreview(
+                    currentQuiz.copy(
+                        draft = merged,
+                        failedBatches = remainingFailed,
+                        isRetryingBatch = false
+                    )
+                )
+                _toastMessage.value = "Batch ${batchIndex + 1} recovered! Quiz now has ${merged.items.size} question(s)."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                val currentStage = _workflowStage.value as? WorkflowStage.TemporaryPreview
+                val currentQuiz = currentStage?.draft as? EphemeralDraft.Quiz ?: return@launch
+                val updatedError = GeminiConfig.redactSensitive(e.localizedMessage)
+                    .ifBlank { "Retry failed. Check Gemini key or wait briefly." }
+                val updatedFailed = currentQuiz.failedBatches.map {
+                    if (it.batchIndex == batchIndex) it.copy(errorMessage = updatedError) else it
+                }
+                _workflowStage.value = WorkflowStage.TemporaryPreview(
+                    currentQuiz.copy(failedBatches = updatedFailed, isRetryingBatch = false)
+                )
+                _toastMessage.value = "Batch ${batchIndex + 1} retry failed."
+            }
+        }
+    }
+
     fun updateNoticeDraftInMemory(transform: (NoticeDraft) -> NoticeDraft) {
         val stage = _workflowStage.value
         val currentDraft = when (stage) {
@@ -972,6 +1116,108 @@ class ManagerViewModel(
             _workflowStage.value = WorkflowStage.TemporaryPreview(
                 EphemeralDraft.Notice(transform(currentDraft.draft))
             )
+        }
+    }
+
+    fun retrySingleMcqItem(index: Int) {
+        val stage = _workflowStage.value
+        val quizState = when (stage) {
+            is WorkflowStage.TemporaryPreview -> stage.draft as? EphemeralDraft.Quiz
+            is WorkflowStage.PublishFailed -> stage.draft as? EphemeralDraft.Quiz
+            else -> null
+        } ?: return
+        if (index !in quizState.draft.items.indices || index in quizState.publishedItemIndices) return
+        val chatId = resolveNormalizedChatIdOrToast() ?: return
+
+        viewModelScope.launch {
+            val sendingStatuses = quizState.itemStatuses.toMutableMap().apply {
+                put(index, QuizItemSendStatus.SENDING)
+            }
+            val sendingDraft = quizState.copy(itemStatuses = sendingStatuses)
+            _workflowStage.value = if (stage is WorkflowStage.PublishFailed) {
+                stage.copy(draft = sendingDraft)
+            } else {
+                WorkflowStage.TemporaryPreview(sendingDraft)
+            }
+
+            val item = quizState.draft.items[index]
+            val result = if (quizState.publishMode == QuizPublishMode.FORMATTED_MESSAGES) {
+                val chunk = TelegramMessageFormatter.formatQuizAsMessageChunks(
+                    topicTitle = quizState.draft.topicTitle,
+                    items = listOf(item)
+                ).first()
+                telegramRepository.publishFormattedMessageChunk(chatId, chunk).map { msgId ->
+                    com.example.data.PublishedPollResult(msgId, "msg_$msgId")
+                }
+            } else {
+                telegramRepository.publishMcqPoll(chatId, item)
+            }
+
+            val latestStage = _workflowStage.value
+            val latestQuiz = when (latestStage) {
+                is WorkflowStage.TemporaryPreview -> latestStage.draft as? EphemeralDraft.Quiz
+                is WorkflowStage.PublishFailed -> latestStage.draft as? EphemeralDraft.Quiz
+                else -> null
+            } ?: return@launch
+
+            val nextPublished = latestQuiz.publishedItemIndices.toMutableSet()
+            val nextStatuses = latestQuiz.itemStatuses.toMutableMap()
+            val nextErrors = latestQuiz.itemErrors.toMutableMap()
+
+            result.onSuccess { published ->
+                if (latestQuiz.publishMode != QuizPublishMode.FORMATTED_MESSAGES) {
+                    pollResultsStore.savePublishedPoll(
+                        PublishedPollRecord(
+                            pollId = published.pollId,
+                            messageId = published.messageId,
+                            topicName = latestQuiz.draft.topicTitle.trim().ifBlank { "General Quiz" },
+                            questionText = item.question.trim(),
+                            options = item.options.map { it.trim() },
+                            correctOptionId = item.correctOptionIndex,
+                            targetChatId = chatId,
+                            publishedAtEpochMs = System.currentTimeMillis()
+                        )
+                    )
+                }
+                nextPublished.add(index)
+                nextStatuses[index] = QuizItemSendStatus.SENT
+                nextErrors.remove(index)
+                _toastMessage.value = "Question ${index + 1} sent to Telegram!"
+                val updated = latestQuiz.copy(
+                    publishedItemIndices = nextPublished,
+                    itemStatuses = nextStatuses,
+                    itemErrors = nextErrors
+                )
+                if (nextPublished.size >= latestQuiz.draft.items.size) {
+                    clearAfterSuccessfulPublish(
+                        PublishReceipt(
+                            contentType = ContentType.MCQ_QUIZ,
+                            postedCount = latestQuiz.draft.items.size,
+                            firstMessageId = published.messageId
+                        )
+                    )
+                } else {
+                    _workflowStage.value = if (latestStage is WorkflowStage.PublishFailed) {
+                        latestStage.copy(draft = updated)
+                    } else {
+                        WorkflowStage.TemporaryPreview(updated)
+                    }
+                }
+            }.onFailure { err ->
+                val safeMsg = err.localizedMessage ?: "Retry failed."
+                nextStatuses[index] = QuizItemSendStatus.FAILED
+                nextErrors[index] = safeMsg
+                val updated = latestQuiz.copy(
+                    itemStatuses = nextStatuses,
+                    itemErrors = nextErrors
+                )
+                _workflowStage.value = if (latestStage is WorkflowStage.PublishFailed) {
+                    latestStage.copy(draft = updated, errorMessage = safeMsg)
+                } else {
+                    WorkflowStage.TemporaryPreview(updated)
+                }
+                _toastMessage.value = "Question ${index + 1} retry failed."
+            }
         }
     }
 
@@ -998,8 +1244,23 @@ class ManagerViewModel(
         val currentDraft = stage.draft as? EphemeralDraft.Quiz ?: return
         if (currentDraft.draft.items.size <= 1 || index in currentDraft.publishedItemIndices) return
         val updatedItems = currentDraft.draft.items.filterIndexed { i, _ -> i != index }
+        val remappedPublished = currentDraft.publishedItemIndices
+            .filter { it != index }
+            .map { if (it > index) it - 1 else it }
+            .toSet()
+        val remappedStatuses = currentDraft.itemStatuses
+            .filterKeys { it != index }
+            .mapKeys { (k, _) -> if (k > index) k - 1 else k }
+        val remappedErrors = currentDraft.itemErrors
+            .filterKeys { it != index }
+            .mapKeys { (k, _) -> if (k > index) k - 1 else k }
         _workflowStage.value = WorkflowStage.TemporaryPreview(
-            currentDraft.copy(draft = QuizDraft(currentDraft.draft.topicTitle, updatedItems))
+            currentDraft.copy(
+                draft = currentDraft.draft.copy(items = updatedItems),
+                publishedItemIndices = remappedPublished,
+                itemStatuses = remappedStatuses,
+                itemErrors = remappedErrors
+            )
         )
     }
 
@@ -1034,9 +1295,10 @@ class ManagerViewModel(
         _generationError.value = null
         _posterError.value = null
         _sourceImageError.value = null
+        _sourceImageLoadProgress.value = null
         _galleryMediaError.value = null
         _composerPoster.value = null
-        _quizSourceImage.value = null
+        _quizSourceImages.value = emptyList()
         _selectedGalleryMedia.value = null
         _formState.update { it.copy(topicPrompt = "", posterPrompt = "", galleryCaption = "") }
         Log.i(TAG, "Temporary draft rejected and cleared from memory.")
@@ -1066,6 +1328,17 @@ class ManagerViewModel(
 
         activePublishJob?.cancel()
         activePublishJob = viewModelScope.launch {
+            var activeChatId = chatId
+            val handleChatMigrated: (String) -> Unit = { newChatId ->
+                activeChatId = newChatId
+                _formState.update { it.copy(targetChatIdInput = newChatId) }
+                viewModelScope.launch {
+                    connectionStore.saveSelectedGroup(
+                        chatId = newChatId,
+                        groupName = _formState.value.savedGroupName
+                    )
+                }
+            }
             when (draftToPublish) {
                 is EphemeralDraft.Notice -> {
                     _workflowStage.value = WorkflowStage.Publishing(
@@ -1075,7 +1348,7 @@ class ManagerViewModel(
                     )
                     val poster = draftToPublish.draft.poster
                     if (poster != null) {
-                        telegramRepository.publishNoticePhoto(chatId, draftToPublish.draft, poster)
+                        telegramRepository.publishNoticePhoto(activeChatId, draftToPublish.draft, poster)
                             .onSuccess { res ->
                                 clearAfterSuccessfulPublish(
                                     PublishReceipt(
@@ -1093,7 +1366,11 @@ class ManagerViewModel(
                                 )
                             }
                     } else {
-                        telegramRepository.publishNotice(chatId, draftToPublish.draft)
+                        telegramRepository.publishNotice(
+                            targetChatId = activeChatId,
+                            notice = draftToPublish.draft,
+                            onChatMigrated = handleChatMigrated
+                        )
                             .onSuccess { msgId ->
                                 clearAfterSuccessfulPublish(
                                     PublishReceipt(
@@ -1115,53 +1392,184 @@ class ManagerViewModel(
 
                 is EphemeralDraft.Quiz -> {
                     val items = draftToPublish.draft.items
+                    val mode = draftToPublish.publishMode
                     val alreadyPublished = draftToPublish.publishedItemIndices.toMutableSet()
+                    val statuses = draftToPublish.itemStatuses.toMutableMap()
+                    val errors = draftToPublish.itemErrors.toMutableMap()
+                    val pendingPollRecords = mutableListOf<PublishedPollRecord>()
+                    val topicLabel = draftToPublish.draft.topicTitle.trim().ifBlank { "General Quiz" }
                     var firstMessageId: Long? = null
                     var sentInThisAttempt = 0
+                    var failureCount = 0
+                    var lastErrorMessage = ""
+                    var fatalAbortError: String? = null
 
-                    for (index in items.indices) {
-                        if (index in alreadyPublished) continue
-
-                        if (sentInThisAttempt > 0) {
-                            delay(POLL_PUBLISH_SPACING_MS)
+                    items.indices.forEach { idx ->
+                        if (idx in alreadyPublished) {
+                            statuses[idx] = QuizItemSendStatus.SENT
+                        } else if (statuses[idx] == null) {
+                            statuses[idx] = QuizItemSendStatus.PENDING
                         }
+                    }
 
-                        _workflowStage.value = WorkflowStage.Publishing(
-                            draft = draftToPublish.copy(publishedItemIndices = alreadyPublished.toSet()),
-                            currentStepIndex = index + 1,
-                            totalSteps = items.size
+                    if (mode == QuizPublishMode.FORMATTED_MESSAGES) {
+                        val remainingItems = items.mapIndexedNotNull { idx, item ->
+                            if (idx in alreadyPublished) null else idx to item
+                        }
+                        val chunks = TelegramMessageFormatter.formatQuizAsMessageChunks(
+                            topicTitle = draftToPublish.draft.topicTitle,
+                            items = remainingItems.map { it.second }
                         )
-
-                        val result = telegramRepository.publishMcqPoll(chatId, items[index])
-                        if (result.isSuccess) {
-                            val published = result.getOrThrow()
-                            if (firstMessageId == null) {
-                                firstMessageId = published.messageId
+                        for ((chunkIdx, chunk) in chunks.withIndex()) {
+                            val originalIndices = chunk.itemIndices.mapNotNull { remainingItems.getOrNull(it)?.first }
+                            if (fatalAbortError != null) {
+                                originalIndices.forEach {
+                                    statuses[it] = QuizItemSendStatus.FAILED
+                                    errors[it] = fatalAbortError!!
+                                }
+                                failureCount += originalIndices.size
+                                continue
                             }
-                            pollResultsStore.savePublishedPoll(
-                                PublishedPollRecord(
-                                    pollId = published.pollId,
-                                    messageId = published.messageId,
-                                    topicName = draftToPublish.draft.topicTitle.trim()
-                                        .ifBlank { "General Quiz" },
-                                    questionText = items[index].question.trim(),
-                                    options = items[index].options.map { it.trim() },
-                                    correctOptionId = items[index].correctOptionIndex,
-                                    targetChatId = chatId,
-                                    publishedAtEpochMs = System.currentTimeMillis()
-                                )
+                            if (chunkIdx > 0) delay(MESSAGE_CHUNK_SPACING_MS)
+                            originalIndices.forEach { statuses[it] = QuizItemSendStatus.SENDING }
+                            _workflowStage.value = WorkflowStage.Publishing(
+                                draft = draftToPublish.copy(
+                                    publishedItemIndices = alreadyPublished.toSet(),
+                                    itemStatuses = statuses.toMap(),
+                                    itemErrors = errors.toMap()
+                                ),
+                                currentStepIndex = (chunkIdx + 1).coerceAtLeast(1),
+                                totalSteps = chunks.size.coerceAtLeast(1)
                             )
-                            alreadyPublished.add(index)
-                            sentInThisAttempt++
-                        } else {
-                            val err = result.exceptionOrNull()
-                            _workflowStage.value = WorkflowStage.PublishFailed(
-                                draft = draftToPublish.copy(publishedItemIndices = alreadyPublished.toSet()),
-                                errorMessage = err?.localizedMessage
-                                    ?: "Failed while publishing question ${index + 1} of ${items.size}."
+                            val res = telegramRepository.publishFormattedMessageChunk(
+                                targetChatId = activeChatId,
+                                chunk = chunk,
+                                onChatMigrated = handleChatMigrated
                             )
-                            return@launch
+                            if (res.isSuccess) {
+                                val msgId = res.getOrThrow()
+                                if (firstMessageId == null) firstMessageId = msgId
+                                originalIndices.forEach {
+                                    alreadyPublished.add(it)
+                                    statuses[it] = QuizItemSendStatus.SENT
+                                    errors.remove(it)
+                                }
+                                sentInThisAttempt += originalIndices.size
+                            } else {
+                                val errObj = res.exceptionOrNull()
+                                val errMsg = errObj?.localizedMessage
+                                    ?: "Failed to send formatted MCQ message chunk ${chunkIdx + 1}."
+                                originalIndices.forEach {
+                                    statuses[it] = QuizItemSendStatus.FAILED
+                                    errors[it] = errMsg
+                                }
+                                failureCount += originalIndices.size
+                                lastErrorMessage = errMsg
+                                if ((errObj as? TelegramApiException)?.isFatalChatOrAuthError == true) {
+                                    fatalAbortError = errMsg
+                                }
+                            }
                         }
+                    } else {
+                        for (index in items.indices) {
+                            if (index in alreadyPublished) continue
+                            if (fatalAbortError != null) {
+                                statuses[index] = QuizItemSendStatus.FAILED
+                                errors[index] = fatalAbortError!!
+                                failureCount++
+                                continue
+                            }
+
+                            if (sentInThisAttempt > 0) {
+                                delay(POLL_PUBLISH_SPACING_MS)
+                            }
+                            statuses[index] = QuizItemSendStatus.SENDING
+                            _workflowStage.value = WorkflowStage.Publishing(
+                                draft = draftToPublish.copy(
+                                    publishedItemIndices = alreadyPublished.toSet(),
+                                    itemStatuses = statuses.toMap(),
+                                    itemErrors = errors.toMap()
+                                ),
+                                currentStepIndex = index + 1,
+                                totalSteps = items.size
+                            )
+
+                            val result = telegramRepository.publishMcqPoll(
+                                targetChatId = activeChatId,
+                                mcq = items[index],
+                                onChatMigrated = handleChatMigrated
+                            )
+                            if (result.isSuccess) {
+                                val published = result.getOrThrow()
+                                if (firstMessageId == null) {
+                                    firstMessageId = published.messageId
+                                }
+                                pendingPollRecords.add(
+                                    PublishedPollRecord(
+                                        pollId = published.pollId,
+                                        messageId = published.messageId,
+                                        topicName = topicLabel,
+                                        questionText = items[index].question.trim(),
+                                        options = items[index].options.map { it.trim() },
+                                        correctOptionId = items[index].correctOptionIndex,
+                                        targetChatId = activeChatId,
+                                        publishedAtEpochMs = System.currentTimeMillis()
+                                    )
+                                )
+                                alreadyPublished.add(index)
+                                statuses[index] = QuizItemSendStatus.SENT
+                                errors.remove(index)
+                                sentInThisAttempt++
+                            } else {
+                                val errObj = result.exceptionOrNull()
+                                val errMsg = errObj?.localizedMessage
+                                    ?: "Failed while publishing question ${index + 1} of ${items.size}."
+                                statuses[index] = QuizItemSendStatus.FAILED
+                                errors[index] = errMsg
+                                failureCount++
+                                lastErrorMessage = errMsg
+                                // Fail fast on chat/auth/permission errors instead of stalling on remaining items
+                                if ((errObj as? TelegramApiException)?.isFatalChatOrAuthError == true) {
+                                    fatalAbortError = errMsg
+                                }
+                            }
+                        }
+
+                        // Persist all published poll records in one atomic DataStore write
+                        if (pendingPollRecords.isNotEmpty()) {
+                            pollResultsStore.savePublishedPolls(pendingPollRecords)
+                        }
+
+                        if (failureCount == 0 && mode == QuizPublishMode.POLLS_AND_KEY) {
+                            val keyChunks = TelegramMessageFormatter.formatAnswerKeyChunks(
+                                topicTitle = draftToPublish.draft.topicTitle,
+                                items = items
+                            )
+                            for (chunk in keyChunks) {
+                                delay(MESSAGE_CHUNK_SPACING_MS)
+                                val keyRes = telegramRepository.publishFormattedMessageChunk(
+                                    targetChatId = activeChatId,
+                                    chunk = chunk,
+                                    onChatMigrated = handleChatMigrated
+                                )
+                                if (keyRes.isFailure) {
+                                    Log.w(TAG, "Answer key chunk failed: ${keyRes.exceptionOrNull()?.localizedMessage}")
+                                    break
+                                }
+                            }
+                        }
+                    }
+
+                    if (failureCount > 0) {
+                        _workflowStage.value = WorkflowStage.PublishFailed(
+                            draft = draftToPublish.copy(
+                                publishedItemIndices = alreadyPublished.toSet(),
+                                itemStatuses = statuses.toMap(),
+                                itemErrors = errors.toMap()
+                            ),
+                            errorMessage = "${alreadyPublished.size}/${items.size} sent. $failureCount failed: $lastErrorMessage"
+                        )
+                        return@launch
                     }
 
                     clearAfterSuccessfulPublish(
@@ -1282,11 +1690,12 @@ class ManagerViewModel(
 
     fun scheduleQuizJob(scheduledAtMs: Long, autoSendSkipApproval: Boolean) {
         val chatId = resolveNormalizedChatIdOrToast() ?: return
-        val quizDraft = when (val stage = _workflowStage.value) {
-            is WorkflowStage.TemporaryPreview -> (stage.draft as? EphemeralDraft.Quiz)?.draft
-            is WorkflowStage.PublishFailed -> (stage.draft as? EphemeralDraft.Quiz)?.draft
+        val quizState = when (val stage = _workflowStage.value) {
+            is WorkflowStage.TemporaryPreview -> stage.draft as? EphemeralDraft.Quiz
+            is WorkflowStage.PublishFailed -> stage.draft as? EphemeralDraft.Quiz
             else -> null
         }
+        val quizDraft = quizState?.draft
         if (quizDraft == null || quizDraft.items.isEmpty()) {
             _toastMessage.value = "Generate an MCQ quiz preview first to schedule it."
             return
@@ -1299,16 +1708,19 @@ class ManagerViewModel(
                 explanation = it.explanation
             )
         }
+        val mode = quizState.publishMode
+        val modeSuffix = if (mode == QuizPublishMode.FORMATTED_MESSAGES) "msgs" else "polls"
         enqueueAndNotify(
             ScheduledJobRecord(
                 id = UUID.randomUUID().toString(),
                 type = ScheduledJobType.MCQ_QUIZ,
-                title = "${quizDraft.topicTitle.take(40)} (${payloads.size} polls)",
+                title = "${quizDraft.topicTitle.take(40)} (${payloads.size} $modeSuffix)",
                 targetChatId = chatId,
                 scheduledAtEpochMs = scheduledAtMs,
                 autoSendSkipApproval = autoSendSkipApproval,
                 quizTopicTitle = quizDraft.topicTitle.ifBlank { "Scheduled Quiz" },
-                quizItems = payloads
+                quizItems = payloads,
+                quizPublishMode = mode.name
             )
         )
     }
@@ -1505,34 +1917,70 @@ class ManagerViewModel(
                     }
 
                     ScheduledJobType.MCQ_QUIZ -> {
-                        var firstMsgId = 0L
-                        var failure: Throwable? = null
-                        job.quizItems.forEachIndexed { idx, payload ->
-                            if (failure != null) return@forEachIndexed
-                            if (idx > 0) delay(POLL_PUBLISH_SPACING_MS)
-                            val item = McqItem(
+                        val mode = runCatching {
+                            QuizPublishMode.valueOf(job.quizPublishMode)
+                        }.getOrDefault(QuizPublishMode.NATIVE_POLLS)
+                        val items = job.quizItems.map { payload ->
+                            McqItem(
                                 question = payload.question,
                                 options = payload.options,
                                 correctOptionIndex = payload.correctOptionIndex,
                                 explanation = payload.explanation
                             )
-                            telegramRepository.publishMcqPoll(job.targetChatId, item)
-                                .onSuccess { published ->
-                                    if (firstMsgId == 0L) firstMsgId = published.messageId
-                                    pollResultsStore.savePublishedPoll(
-                                        PublishedPollRecord(
-                                            pollId = published.pollId,
-                                            messageId = published.messageId,
-                                            topicName = job.quizTopicTitle.ifBlank { "Scheduled Quiz" },
-                                            questionText = item.question.trim(),
-                                            options = item.options.map { it.trim() },
-                                            correctOptionId = item.correctOptionIndex,
-                                            targetChatId = job.targetChatId,
-                                            publishedAtEpochMs = System.currentTimeMillis()
+                        }
+                        var jobChatId = job.targetChatId
+                        val onJobMigrated: (String) -> Unit = { migrated -> jobChatId = migrated }
+                        var firstMsgId = 0L
+                        var failure: Throwable? = null
+                        val scheduledPollRecords = mutableListOf<PublishedPollRecord>()
+                        val topicLabel = job.quizTopicTitle.ifBlank { "Scheduled Quiz" }
+                        if (mode == QuizPublishMode.FORMATTED_MESSAGES) {
+                            val chunks = TelegramMessageFormatter.formatQuizAsMessageChunks(
+                                topicTitle = topicLabel,
+                                items = items
+                            )
+                            chunks.forEachIndexed { idx, chunk ->
+                                if (failure != null) return@forEachIndexed
+                                if (idx > 0) delay(MESSAGE_CHUNK_SPACING_MS)
+                                telegramRepository.publishFormattedMessageChunk(jobChatId, chunk, onJobMigrated)
+                                    .onSuccess { msgId -> if (firstMsgId == 0L) firstMsgId = msgId }
+                                    .onFailure { err -> failure = err }
+                            }
+                        } else {
+                            items.forEachIndexed { idx, item ->
+                                if (failure != null) return@forEachIndexed
+                                if (idx > 0) delay(POLL_PUBLISH_SPACING_MS)
+                                telegramRepository.publishMcqPoll(jobChatId, item, onJobMigrated)
+                                    .onSuccess { published ->
+                                        if (firstMsgId == 0L) firstMsgId = published.messageId
+                                        scheduledPollRecords.add(
+                                            PublishedPollRecord(
+                                                pollId = published.pollId,
+                                                messageId = published.messageId,
+                                                topicName = topicLabel,
+                                                questionText = item.question.trim(),
+                                                options = item.options.map { it.trim() },
+                                                correctOptionId = item.correctOptionIndex,
+                                                targetChatId = jobChatId,
+                                                publishedAtEpochMs = System.currentTimeMillis()
+                                            )
                                         )
-                                    )
+                                    }
+                                    .onFailure { err -> failure = err }
+                            }
+                            if (scheduledPollRecords.isNotEmpty()) {
+                                pollResultsStore.savePublishedPolls(scheduledPollRecords)
+                            }
+                            if (failure == null && mode == QuizPublishMode.POLLS_AND_KEY) {
+                                val keyChunks = TelegramMessageFormatter.formatAnswerKeyChunks(
+                                    topicTitle = topicLabel,
+                                    items = items
+                                )
+                                keyChunks.forEach { chunk ->
+                                    delay(MESSAGE_CHUNK_SPACING_MS)
+                                    telegramRepository.publishFormattedMessageChunk(jobChatId, chunk, onJobMigrated)
                                 }
-                                .onFailure { err -> failure = err }
+                            }
                         }
                         if (failure != null) Result.failure(failure!!) else Result.success(firstMsgId)
                     }
@@ -1587,10 +2035,11 @@ class ManagerViewModel(
     private fun clearAfterSuccessfulPublish(receipt: PublishReceipt) {
         _formState.update { it.copy(topicPrompt = "", posterPrompt = "", galleryCaption = "") }
         _composerPoster.value = null
-        _quizSourceImage.value = null
+        _quizSourceImages.value = emptyList()
         _selectedGalleryMedia.value = null
         _posterError.value = null
         _sourceImageError.value = null
+        _sourceImageLoadProgress.value = null
         _galleryMediaError.value = null
         _generationError.value = null
         _workflowStage.value = WorkflowStage.PublishedAndCleared(receipt)

@@ -3,6 +3,8 @@ package com.example.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.model.QuizSourceImage
@@ -12,15 +14,15 @@ import java.io.ByteArrayOutputStream
 import kotlin.math.max
 
 /**
- * Safely reads an image from a zero-permission Android Photo Picker URI directly into RAM,
- * downscaling oversized photos so multimodal AI Vision calls stay fast and avoid OOM errors.
- * Never persists any file to disk or cache.
+ * Safely reads images from zero-permission Android Photo Picker or OpenMultipleDocuments URIs
+ * directly into RAM using two-pass streaming bounds decoding + EXIF rotation + downscaling
+ * to max 1600px JPEG. Avoids holding raw 50MP phone camera buffers in memory so unlimited
+ * photo batches stay fast and crash-free. Never persists any file to disk or cache.
  */
 object ImageCompressionHelper {
 
-    private const val MAX_EDGE_PX = 1600
-    private const val MAX_RAW_PNG_BYTES = 1_500_000
-    private const val JPEG_QUALITY = 85
+    const val MAX_EDGE_PX = 1600
+    private const val JPEG_QUALITY = 82
 
     suspend fun loadQuizSourceImage(
         context: Context,
@@ -30,80 +32,108 @@ object ImageCompressionHelper {
             val resolver = context.contentResolver
             val detectedMime = resolver.getType(uri)?.lowercase().orEmpty()
             if (detectedMime.isNotBlank() &&
-                detectedMime !in setOf("image/jpeg", "image/jpg", "image/png", "image/webp")
+                !detectedMime.startsWith("image/")
             ) {
                 return@withContext Result.failure(
-                    IllegalArgumentException("Please select a JPEG, PNG, or WebP image.")
+                    IllegalArgumentException("Please select a valid image file (JPEG, PNG, or WebP).")
                 )
             }
 
-            val displayName = queryDisplayName(context, uri) ?: "quiz_source.jpg"
-            val rawBytes = resolver.openInputStream(uri)?.use { it.readBytes() }
-                ?: return@withContext Result.failure(
-                    IllegalStateException("Unable to read the selected image.")
-                )
-            if (rawBytes.isEmpty()) {
-                return@withContext Result.failure(
-                    IllegalStateException("The selected image file is empty.")
-                )
-            }
+            val (displayName, reportedSize) = queryDisplayNameAndSize(context, uri)
+            val safeName = displayName ?: "notes_photo.jpg"
 
-            // Inspect dimensions without allocating full pixel buffer
+            // Pass 1: decode image bounds only without allocating pixel buffer or full raw byte array
             val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+            resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, boundsOpts)
+            } ?: return@withContext Result.failure(
+                IllegalStateException("Unable to open the selected image.")
+            )
+
             val width = boundsOpts.outWidth
             val height = boundsOpts.outHeight
             if (width <= 0 || height <= 0) {
                 return@withContext Result.failure(
-                    IllegalArgumentException("Could not decode the selected image. Choose a valid JPEG or PNG.")
+                    IllegalArgumentException("Could not decode '$safeName'. Choose a valid JPEG, PNG, or WebP photo.")
                 )
             }
 
+            // Compute optimal power-of-2 subsampling factor before allocating pixel memory
             val maxDim = max(width, height)
-            val isPng = detectedMime == "image/png"
-            if (isPng && maxDim <= MAX_EDGE_PX && rawBytes.size <= MAX_RAW_PNG_BYTES) {
-                return@withContext Result.success(
-                    QuizSourceImage(
-                        imageBytes = rawBytes,
-                        mimeType = "image/png",
-                        displayName = displayName
-                    )
-                )
-            }
-
             var sampleSize = 1
             while ((maxDim / sampleSize) > MAX_EDGE_PX * 2) {
                 sampleSize *= 2
             }
 
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val decoded = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts)
-                ?: return@withContext Result.failure(
-                    IllegalStateException("Unable to process the selected image.")
-                )
+            // Pass 2: decode downsampled bitmap directly from stream
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.RGB_565
+            }
+            val decoded = resolver.openInputStream(uri)?.use { stream ->
+                BitmapFactory.decodeStream(stream, null, decodeOpts)
+            } ?: return@withContext Result.failure(
+                IllegalStateException("Unable to decode '$safeName'.")
+            )
 
-            val scaledBitmap = scaleDownIfNeeded(decoded, MAX_EDGE_PX)
+            // Apply EXIF rotation so sideways phone camera notes photos are OCR'd upright
+            val rotationDegrees = readExifRotationDegrees(context, uri)
+            val rotated = if (rotationDegrees != 0) {
+                val matrix = Matrix().apply { postRotate(rotationDegrees.toFloat()) }
+                val r = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                if (r !== decoded) decoded.recycle()
+                r
+            } else {
+                decoded
+            }
+
+            val scaledBitmap = scaleDownIfNeeded(rotated, MAX_EDGE_PX)
             val outputStream = ByteArrayOutputStream()
             scaledBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, outputStream)
             val compressed = outputStream.toByteArray()
 
-            if (scaledBitmap !== decoded) {
+            if (scaledBitmap !== rotated) {
                 scaledBitmap.recycle()
             }
-            decoded.recycle()
+            rotated.recycle()
+
+            if (compressed.isEmpty()) {
+                return@withContext Result.failure(
+                    IllegalStateException("Compressed image for '$safeName' is empty.")
+                )
+            }
 
             Result.success(
                 QuizSourceImage(
                     imageBytes = compressed,
                     mimeType = "image/jpeg",
-                    displayName = displayName
+                    displayName = safeName,
+                    originalSizeBytes = if (reportedSize > 0L) reportedSize else compressed.size.toLong()
                 )
+            )
+        } catch (oom: OutOfMemoryError) {
+            Result.failure(
+                IllegalStateException("Low memory while compressing photo. Try selecting smaller batches.")
             )
         } catch (e: Exception) {
             Result.failure(
                 IllegalStateException(e.localizedMessage ?: "Failed to load selected image.")
             )
         }
+    }
+
+    private fun readExifRotationDegrees(context: Context, uri: Uri): Int = try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            val exif = ExifInterface(stream)
+            when (exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        } ?: 0
+    } catch (_: Exception) {
+        0
     }
 
     private fun scaleDownIfNeeded(bitmap: Bitmap, maxEdge: Int): Bitmap {
@@ -115,24 +145,27 @@ object ImageCompressionHelper {
         return Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
     }
 
-    private fun queryDisplayName(context: Context, uri: Uri): String? {
+    private fun queryDisplayNameAndSize(context: Context, uri: Uri): Pair<String?, Long> {
         return try {
             context.contentResolver.query(
                 uri,
-                arrayOf(OpenableColumns.DISPLAY_NAME),
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
                 null,
                 null,
                 null
             )?.use { cursor ->
                 if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) cursor.getString(idx)?.takeIf { it.isNotBlank() } else null
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val name = if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() } else null
+                    val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
+                    name to size
                 } else {
-                    null
+                    null to 0L
                 }
-            }
+            } ?: (null to 0L)
         } catch (_: Exception) {
-            null
+            null to 0L
         }
     }
 }

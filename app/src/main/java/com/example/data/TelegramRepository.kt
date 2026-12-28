@@ -15,6 +15,7 @@ import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.ConnectionPool
 import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
@@ -27,6 +28,17 @@ import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import java.util.concurrent.TimeUnit
+
+class TelegramApiException(
+    message: String,
+    val httpStatus: Int,
+    val telegramErrorCode: Int? = null,
+    val rawDescription: String = "",
+    val migrateToChatId: Long? = null,
+    val retryAfterSeconds: Int? = null,
+    val isFatalChatOrAuthError: Boolean = false,
+    val isEntityParseError: Boolean = false
+) : IllegalStateException(message)
 
 private const val TAG = "TelegramRepo"
 private const val TELEGRAM_BASE_URL = "https://api.telegram.org/"
@@ -92,13 +104,45 @@ class TelegramRepository {
         Types.newParameterizedType(TelegramResponse::class.java, Any::class.java)
     )
 
+    @Volatile
+    private var cachedBotUsername: String? = null
+
+    @Volatile
+    private var cachedBotKey: String = ""
+
+    private fun currentBotCacheKey(): String =
+        "${activeBaseUrl}|${TelegramConfig.botToken().hashCode()}"
+
+    private fun getCachedBotUsername(): String? =
+        if (cachedBotKey == currentBotCacheKey()) cachedBotUsername else null
+
+    private fun cacheBotUsername(username: String?) {
+        val clean = username?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() } ?: return
+        cachedBotKey = currentBotCacheKey()
+        cachedBotUsername = clean
+    }
+
     /**
-     * Explicitly configured with NO disk cache and NO HTTP body/URL logger
-     * so bot tokens and educational message/quiz bodies are never cached or logged.
-     * Extended writeTimeout supports up to 300 MB videos on Local Bot API servers.
+     * Fast persistent keep-alive client for JSON API calls (sendMessage, sendPoll, getChat, etc.).
+     * NO disk cache and NO HTTP body/URL logger so tokens and content are never cached or logged.
      */
-    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+    private val fastOkHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cache(null)
+        .connectionPool(ConnectionPool(10, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
+        .connectTimeout(12, TimeUnit.SECONDS)
+        .readTimeout(25, TimeUnit.SECONDS)
+        .writeTimeout(25, TimeUnit.SECONDS)
+        .build()
+
+    /**
+     * Extended-timeout streaming client exclusively for large multipart photo/video/document uploads.
+     * Supports up to 300 MB videos on Local Bot API servers.
+     */
+    private val mediaOkHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .cache(null)
+        .connectionPool(ConnectionPool(4, 5, TimeUnit.MINUTES))
+        .retryOnConnectionFailure(true)
         .connectTimeout(25, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(600, TimeUnit.SECONDS)
@@ -106,7 +150,14 @@ class TelegramRepository {
 
     private val api: TelegramApiService = Retrofit.Builder()
         .baseUrl(TELEGRAM_BASE_URL)
-        .client(okHttpClient)
+        .client(fastOkHttpClient)
+        .addConverterFactory(MoshiConverterFactory.create(moshi))
+        .build()
+        .create(TelegramApiService::class.java)
+
+    private val mediaApi: TelegramApiService = Retrofit.Builder()
+        .baseUrl(TELEGRAM_BASE_URL)
+        .client(mediaOkHttpClient)
         .addConverterFactory(MoshiConverterFactory.create(moshi))
         .build()
         .create(TelegramApiService::class.java)
@@ -127,6 +178,7 @@ class TelegramRepository {
                 val botUser = parseTelegramResponse(meResp, "Bot identification").getOrElse {
                     return@withContext Result.failure(it)
                 }
+                cacheBotUsername(botUser.username)
 
                 val updatesResp = api.getUpdates(
                     url = endpoint("getUpdates"),
@@ -240,6 +292,7 @@ class TelegramRepository {
                 val botUser = parseTelegramResponse(meResp, "Bot verification").getOrElse {
                     return@withContext Result.failure(it)
                 }
+                cacheBotUsername(botUser.username)
 
                 val chatResp = api.getChat(
                     url = endpoint("getChat"),
@@ -291,54 +344,41 @@ class TelegramRepository {
 
     suspend fun publishNotice(
         targetChatId: String,
-        notice: NoticeDraft
+        notice: NoticeDraft,
+        onChatMigrated: ((String) -> Unit)? = null
     ): Result<Long> = withContext(Dispatchers.IO) {
         val tokenError = TelegramConfig.botTokenValidationError()
         if (tokenError != null) {
             return@withContext Result.failure(IllegalStateException(tokenError))
         }
-        val cleanChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+        var activeChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
             return@withContext Result.failure(it)
         }
 
-        val text = notice.toTelegramMessageText()
-        if (text.length > 4096) {
-            return@withContext Result.failure(
-                IllegalArgumentException(
-                    "Notice exceeds Telegram's 4,096-character message limit (${text.length} chars)."
-                )
-            )
+        val text = notice.toTelegramMessageText().trim()
+        if (text.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Notice message text cannot be empty."))
         }
+        val chunks = TelegramMessageFormatter.splitPlainTextChunks(text)
+        var firstMessageId = 0L
 
-        try {
-            val response = api.sendMessage(
-                url = endpoint("sendMessage"),
-                request = SendMessageRequest(
-                    chatId = cleanChatId,
-                    text = text,
-                    disableWebPagePreview = true
-                )
+        for ((idx, chunkText) in chunks.withIndex()) {
+            if (idx > 0) kotlinx.coroutines.delay(150L)
+            val chunkRes = sendMessageWith429Retry(
+                initialChatId = activeChatId,
+                text = chunkText,
+                parseMode = null,
+                operation = if (chunks.size > 1) "Notice publish (${idx + 1}/${chunks.size})" else "Notice publish",
+                onChatMigrated = { migrated ->
+                    activeChatId = migrated
+                    onChatMigrated?.invoke(migrated)
+                }
             )
-            val result = parseTelegramResponse(
-                response = response,
-                operation = "Notice publish",
-                resolveBotUsernameOnAccessError = true
-            ).getOrElse {
-                return@withContext Result.failure(it)
-            }
-            Log.i(TAG, "Notice published permanently to Telegram (HTTP ${response.code()}).")
-            Result.success(result.messageId)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Notice publish failed: ${e.javaClass.simpleName}")
-            Result.failure(
-                IllegalStateException(
-                    TelegramConfig.redactSensitive(e.localizedMessage)
-                        .ifBlank { "Network error while publishing notice to Telegram." }
-                )
-            )
+            val msgId = chunkRes.getOrElse { return@withContext Result.failure(it) }
+            if (firstMessageId == 0L) firstMessageId = msgId
         }
+        Log.i(TAG, "Notice published permanently to Telegram (${chunks.size} chunk(s)).")
+        Result.success(firstMessageId)
     }
 
     /**
@@ -388,7 +428,7 @@ class TelegramRepository {
         )
 
         try {
-            val response = api.sendPhoto(
+            val response = mediaApi.sendPhoto(
                 url = endpoint("sendPhoto"),
                 chatId = chatIdPart,
                 photo = photoPart,
@@ -404,24 +444,21 @@ class TelegramRepository {
 
             var followUpSent = false
             if (needsFollowUp) {
-                val followUpResp = api.sendMessage(
-                    url = endpoint("sendMessage"),
-                    request = SendMessageRequest(
-                        chatId = cleanChatId,
-                        text = fullText,
-                        disableWebPagePreview = true
-                    )
-                )
-                parseTelegramResponse(
-                    response = followUpResp,
-                    operation = "Notice full-text follow-up",
-                    resolveBotUsernameOnAccessError = true
-                ).getOrElse { err ->
-                    return@withContext Result.failure(
-                        IllegalStateException(
-                            "Poster sent (Message #${result.messageId}), but full notice follow-up failed: ${err.localizedMessage}"
+                val chunks = TelegramMessageFormatter.splitPlainTextChunks(fullText)
+                for ((idx, chunkText) in chunks.withIndex()) {
+                    if (idx > 0) kotlinx.coroutines.delay(150L)
+                    sendMessageWith429Retry(
+                        initialChatId = cleanChatId,
+                        text = chunkText,
+                        parseMode = null,
+                        operation = "Notice full-text follow-up"
+                    ).getOrElse { err ->
+                        return@withContext Result.failure(
+                            IllegalStateException(
+                                "Poster sent (Message #${result.messageId}), but full notice follow-up failed: ${err.localizedMessage}"
+                            )
                         )
-                    )
+                    }
                 }
                 followUpSent = true
             }
@@ -528,7 +565,7 @@ class TelegramRepository {
                         onProgress = onProgress
                     )
                     val videoPart = MultipartBody.Part.createFormData("video", safeFileName, streamingBody)
-                    api.sendVideo(
+                    mediaApi.sendVideo(
                         url = endpoint("sendVideo"),
                         chatId = chatIdPart,
                         video = videoPart,
@@ -548,7 +585,7 @@ class TelegramRepository {
                         onProgress = onProgress
                     )
                     val docPart = MultipartBody.Part.createFormData("document", safeFileName, streamingBody)
-                    api.sendDocument(
+                    mediaApi.sendDocument(
                         url = endpoint("sendDocument"),
                         chatId = chatIdPart,
                         document = docPart,
@@ -566,7 +603,7 @@ class TelegramRepository {
                     )
                     val photoName = safeFileName.substringBeforeLast('.') + ".jpg"
                     val photoPart = MultipartBody.Part.createFormData("photo", photoName, jpegBody)
-                    api.sendPhoto(
+                    mediaApi.sendPhoto(
                         url = endpoint("sendPhoto"),
                         chatId = chatIdPart,
                         photo = photoPart,
@@ -585,7 +622,7 @@ class TelegramRepository {
                         onProgress = onProgress
                     )
                     val photoPart = MultipartBody.Part.createFormData("photo", safeFileName, streamingBody)
-                    api.sendPhoto(
+                    mediaApi.sendPhoto(
                         url = endpoint("sendPhoto"),
                         chatId = chatIdPart,
                         photo = photoPart,
@@ -650,7 +687,7 @@ class TelegramRepository {
                 .header("Content-Type", "application/json")
                 .post(jsonPayload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
-            okHttpClient.newCall(req).execute().use { resp ->
+            fastOkHttpClient.newCall(req).execute().use { resp ->
                 if (resp.isSuccessful) {
                     Result.success(Unit)
                 } else {
@@ -730,82 +767,224 @@ class TelegramRepository {
         }
     }
 
+    /**
+     * Publishes a single formatted HTML message chunk (<= 4096 chars) to Telegram.
+     * Automatically falls back to plain text if Telegram rejects HTML entities,
+     * and auto-retries up to 2 times on HTTP 429 respecting Telegram's retry_after parameter.
+     */
+    suspend fun publishFormattedMessageChunk(
+        targetChatId: String,
+        chunk: FormattedMessageChunk,
+        onChatMigrated: ((String) -> Unit)? = null
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        val tokenError = TelegramConfig.botTokenValidationError()
+        if (tokenError != null) {
+            return@withContext Result.failure(IllegalStateException(tokenError))
+        }
+        var activeChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        val htmlBody = chunk.htmlText.trim().take(TelegramMessageFormatter.TELEGRAM_MESSAGE_LIMIT)
+        val plainBody = chunk.plainText.trim().take(TelegramMessageFormatter.TELEGRAM_MESSAGE_LIMIT)
+        if (plainBody.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Message content is empty."))
+        }
+
+        val sendResult = sendMessageWith429Retry(
+            initialChatId = activeChatId,
+            text = htmlBody,
+            parseMode = "HTML",
+            operation = "Formatted MCQ message publish",
+            onChatMigrated = { migrated ->
+                activeChatId = migrated
+                onChatMigrated?.invoke(migrated)
+            }
+        )
+        if (sendResult.isSuccess) {
+            return@withContext sendResult
+        }
+
+        val ex = sendResult.exceptionOrNull()
+        val isEntityError = (ex as? TelegramApiException)?.isEntityParseError == true ||
+            isEntityParseFailureMessage(ex?.localizedMessage.orEmpty())
+        if (isEntityError) {
+            Log.w(TAG, "Telegram rejected HTML entities; falling back immediately to plain text.")
+            return@withContext sendMessageWith429Retry(
+                initialChatId = activeChatId,
+                text = plainBody,
+                parseMode = null,
+                operation = "MCQ plain-text fallback publish",
+                onChatMigrated = onChatMigrated
+            )
+        }
+        sendResult
+    }
+
+    private suspend fun sendMessageWith429Retry(
+        initialChatId: String,
+        text: String,
+        parseMode: String?,
+        operation: String,
+        onChatMigrated: ((String) -> Unit)? = null
+    ): Result<Long> {
+        var activeChatId = initialChatId
+        var didMigrate = false
+        var lastError: Throwable? = null
+        val sendUrl = endpoint("sendMessage")
+
+        for (attempt in 0..2) {
+            try {
+                val response = api.sendMessage(
+                    url = sendUrl,
+                    request = SendMessageRequest(
+                        chatId = activeChatId,
+                        text = text,
+                        parseMode = parseMode,
+                        disableWebPagePreview = true
+                    )
+                )
+                if (response.code() == 429 && attempt < 2) {
+                    val waitSec = extractRetryAfterSeconds(response)?.coerceIn(1, 15) ?: (2 * (attempt + 1))
+                    Log.w(TAG, "Telegram HTTP 429 on $operation; waiting ${waitSec}s before retry.")
+                    kotlinx.coroutines.delay(waitSec * 1000L)
+                    continue
+                }
+                val parsed = parseTelegramResponse(
+                    response = response,
+                    operation = operation,
+                    resolveBotUsernameOnAccessError = true
+                )
+                if (parsed.isSuccess) {
+                    return parsed.map { it.messageId }
+                }
+                val apiEx = parsed.exceptionOrNull() as? TelegramApiException
+                val migratedId = apiEx?.migrateToChatId?.toString()
+                if (!didMigrate && !migratedId.isNullOrBlank() && migratedId != activeChatId) {
+                    didMigrate = true
+                    activeChatId = migratedId
+                    onChatMigrated?.invoke(migratedId)
+                    Log.i(TAG, "Group upgraded to supergroup; retrying sendMessage with $migratedId.")
+                    continue
+                }
+                return parsed.map { it.messageId }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastError = e
+                if (attempt < 2) {
+                    kotlinx.coroutines.delay(450L * (attempt + 1))
+                }
+            }
+        }
+        return Result.failure(
+            IllegalStateException(
+                TelegramConfig.redactSensitive(lastError?.localizedMessage)
+                    .ifBlank { "Network error during $operation." }
+            )
+        )
+    }
+
+    private fun <T> extractRetryAfterSeconds(response: Response<TelegramResponse<T>>): Int? {
+        val fromBody = response.body()?.parameters?.retryAfter
+        if (fromBody != null && fromBody > 0) return fromBody
+        return try {
+            val source = response.errorBody()?.source() ?: return null
+            source.request(8192L)
+            val raw = source.peek().readUtf8()
+            if (raw.isBlank()) null
+            else errorResponseAdapter.fromJson(raw)?.parameters?.retryAfter?.takeIf { it > 0 }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun publishMcqPoll(
         targetChatId: String,
-        mcq: McqItem
+        mcq: McqItem,
+        onChatMigrated: ((String) -> Unit)? = null
     ): Result<PublishedPollResult> = withContext(Dispatchers.IO) {
         val tokenError = TelegramConfig.botTokenValidationError()
         if (tokenError != null) {
             return@withContext Result.failure(IllegalStateException(tokenError))
         }
-        val cleanChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+        var activeChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
             return@withContext Result.failure(it)
         }
 
-        val cleanQuestion = mcq.question.trim()
-        val cleanOptions = mcq.options.map { it.trim() }
-        val cleanExplanation = mcq.explanation.trim().takeIf { it.isNotEmpty() }
+        // Automatically sanitize and clamp to Telegram Poll limits (<=300q, 2..10 distinct <=100 opts, <=200 exp)
+        val sanitized = McqJsonParser.sanitizeForTelegramPoll(mcq)
+            ?: return@withContext Result.failure(
+                IllegalArgumentException("Quiz question must be non-empty with at least 2 distinct options.")
+            )
+        val cleanQuestion = sanitized.question
+        val cleanOptions = sanitized.options
+        val cleanExplanation = sanitized.explanation.trim().takeIf { it.isNotEmpty() }
+        val sendPollUrl = endpoint("sendPoll")
 
-        if (cleanQuestion.length !in 1..300) {
-            return@withContext Result.failure(
-                IllegalArgumentException("Quiz question must be between 1 and 300 characters for Telegram Polls.")
-            )
-        }
-        if (cleanOptions.size !in 2..10 || cleanOptions.any { it.length !in 1..100 }) {
-            return@withContext Result.failure(
-                IllegalArgumentException("Each quiz option must be 1–100 characters (2–10 options).")
-            )
-        }
-        if (mcq.correctOptionIndex !in cleanOptions.indices) {
-            return@withContext Result.failure(
-                IllegalArgumentException("Select a valid correct answer option before publishing.")
-            )
-        }
-        if ((cleanExplanation?.length ?: 0) > 200) {
-            return@withContext Result.failure(
-                IllegalArgumentException("Quiz explanation must be 200 characters or fewer for Telegram Polls.")
-            )
-        }
-
-        try {
-            val response = api.sendPoll(
-                url = endpoint("sendPoll"),
-                request = SendQuizPollRequest(
-                    chatId = cleanChatId,
-                    question = cleanQuestion,
-                    options = cleanOptions.map { InputPollOption(text = it) },
-                    type = "quiz",
-                    correctOptionId = mcq.correctOptionIndex,
-                    explanation = cleanExplanation,
-                    isAnonymous = false
+        var didMigrate = false
+        var lastException: Throwable? = null
+        for (attempt in 0..2) {
+            try {
+                val response = api.sendPoll(
+                    url = sendPollUrl,
+                    request = SendQuizPollRequest(
+                        chatId = activeChatId,
+                        question = cleanQuestion,
+                        options = cleanOptions.map { InputPollOption(text = it) },
+                        type = "quiz",
+                        correctOptionId = sanitized.correctOptionIndex,
+                        explanation = cleanExplanation,
+                        isAnonymous = false
+                    )
                 )
-            )
-            val result = parseTelegramResponse(
-                response = response,
-                operation = "Quiz poll publish",
-                resolveBotUsernameOnAccessError = true
-            ).getOrElse {
-                return@withContext Result.failure(it)
+                if (response.code() == 429 && attempt < 2) {
+                    val waitSec = extractRetryAfterSeconds(response)?.coerceIn(1, 15) ?: (2 * (attempt + 1))
+                    Log.w(TAG, "Telegram HTTP 429 on sendPoll; waiting ${waitSec}s before retry.")
+                    kotlinx.coroutines.delay(waitSec * 1000L)
+                    continue
+                }
+                val parsed = parseTelegramResponse(
+                    response = response,
+                    operation = "Quiz poll publish",
+                    resolveBotUsernameOnAccessError = true
+                )
+                if (parsed.isSuccess) {
+                    val result = parsed.getOrThrow()
+                    val pollId = result.poll?.id.orEmpty().ifBlank { "msg_${result.messageId}" }
+                    Log.i(TAG, "MCQ poll published permanently to Telegram (HTTP ${response.code()}).")
+                    return@withContext Result.success(
+                        PublishedPollResult(
+                            messageId = result.messageId,
+                            pollId = pollId
+                        )
+                    )
+                }
+                val apiEx = parsed.exceptionOrNull() as? TelegramApiException
+                val migratedId = apiEx?.migrateToChatId?.toString()
+                if (!didMigrate && !migratedId.isNullOrBlank() && migratedId != activeChatId) {
+                    didMigrate = true
+                    activeChatId = migratedId
+                    onChatMigrated?.invoke(migratedId)
+                    Log.i(TAG, "Group upgraded to supergroup; retrying sendPoll with $migratedId.")
+                    continue
+                }
+                return@withContext Result.failure(parsed.exceptionOrNull()!!)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastException = e
+                if (attempt < 2) {
+                    kotlinx.coroutines.delay(450L * (attempt + 1))
+                }
             }
-            val pollId = result.poll?.id.orEmpty().ifBlank { "msg_${result.messageId}" }
-            Log.i(TAG, "MCQ poll published permanently to Telegram (HTTP ${response.code()}).")
-            Result.success(
-                PublishedPollResult(
-                    messageId = result.messageId,
-                    pollId = pollId
-                )
-            )
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            Log.e(TAG, "Quiz poll publish failed: ${e.javaClass.simpleName}")
-            Result.failure(
-                IllegalStateException(
-                    TelegramConfig.redactSensitive(e.localizedMessage)
-                        .ifBlank { "Network error while publishing MCQ poll to Telegram." }
-                )
-            )
         }
+        Log.e(TAG, "Quiz poll publish failed after retries: ${lastException?.javaClass?.simpleName}")
+        Result.failure(
+            IllegalStateException(
+                TelegramConfig.redactSensitive(lastException?.localizedMessage)
+                    .ifBlank { "Network error while publishing MCQ poll to Telegram." }
+            )
+        )
     }
 
     /**
@@ -864,17 +1043,20 @@ class TelegramRepository {
             }
         }
 
-    private suspend fun fetchBotUsernameQuietly(): String? = try {
-        val resp = api.getMe(endpoint("getMe"))
-        if (resp.isSuccessful && resp.body()?.ok == true) {
-            resp.body()?.result?.username?.takeIf { it.isNotBlank() }
-        } else {
+    private suspend fun fetchBotUsernameQuietly(): String? {
+        getCachedBotUsername()?.let { return it }
+        return try {
+            val resp = api.getMe(endpoint("getMe"))
+            if (resp.isSuccessful && resp.body()?.ok == true) {
+                resp.body()?.result?.username?.takeIf { it.isNotBlank() }?.also { cacheBotUsername(it) }
+            } else {
+                null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
             null
         }
-    } catch (e: CancellationException) {
-        throw e
-    } catch (_: Exception) {
-        null
     }
 
     private suspend fun <T> parseTelegramResponse(
@@ -890,7 +1072,7 @@ class TelegramRepository {
                 return Result.success(body.result)
             }
             val desc = body?.description.orEmpty()
-            val resolvedBot = botUsernameHint ?: if (resolveBotUsernameOnAccessError && isAccessOrChatError(httpCode, desc)) {
+            val resolvedBot = botUsernameHint ?: getCachedBotUsername() ?: if (resolveBotUsernameOnAccessError && isAccessOrChatError(httpCode, desc)) {
                 fetchBotUsernameQuietly()
             } else {
                 null
@@ -904,7 +1086,18 @@ class TelegramRepository {
                 retryAfterSeconds = body?.parameters?.retryAfter,
                 botUsername = resolvedBot
             )
-            return Result.failure(IllegalStateException(message))
+            return Result.failure(
+                TelegramApiException(
+                    message = message,
+                    httpStatus = httpCode,
+                    telegramErrorCode = body?.errorCode,
+                    rawDescription = desc,
+                    migrateToChatId = body?.parameters?.migrateToChatId,
+                    retryAfterSeconds = body?.parameters?.retryAfter,
+                    isFatalChatOrAuthError = isFatalChatOrAuthFailure(httpCode, desc),
+                    isEntityParseError = isEntityParseFailureMessage(desc)
+                )
+            )
         }
 
         val errBody = try {
@@ -922,7 +1115,7 @@ class TelegramRepository {
             null
         }
         val desc = parsedError?.description.orEmpty()
-        val resolvedBot = botUsernameHint ?: if (resolveBotUsernameOnAccessError && isAccessOrChatError(httpCode, desc)) {
+        val resolvedBot = botUsernameHint ?: getCachedBotUsername() ?: if (resolveBotUsernameOnAccessError && isAccessOrChatError(httpCode, desc)) {
             fetchBotUsernameQuietly()
         } else {
             null
@@ -936,12 +1129,46 @@ class TelegramRepository {
             retryAfterSeconds = parsedError?.parameters?.retryAfter,
             botUsername = resolvedBot
         )
-        return Result.failure(IllegalStateException(message))
+        return Result.failure(
+            TelegramApiException(
+                message = message,
+                httpStatus = httpCode,
+                telegramErrorCode = parsedError?.errorCode,
+                rawDescription = desc,
+                migrateToChatId = parsedError?.parameters?.migrateToChatId,
+                retryAfterSeconds = parsedError?.parameters?.retryAfter,
+                isFatalChatOrAuthError = isFatalChatOrAuthFailure(httpCode, desc),
+                isEntityParseError = isEntityParseFailureMessage(desc)
+            )
+        )
     }
 
     companion object {
         private val GROUP_CHAT_TYPES = setOf("group", "supergroup", "channel")
         private val ACTIVE_MEMBER_STATUSES = setOf("creator", "administrator", "member", "restricted")
+
+        internal fun isEntityParseFailureMessage(description: String): Boolean {
+            val lower = description.lowercase()
+            return "parse entities" in lower ||
+                "can't find end" in lower ||
+                "unsupported start tag" in lower ||
+                "unsupported end tag" in lower ||
+                "tg-spoiler" in lower ||
+                ("html" in lower && "tag" in lower)
+        }
+
+        internal fun isFatalChatOrAuthFailure(httpStatus: Int, description: String): Boolean {
+            if (httpStatus == 401 || httpStatus == 403) return true
+            val lower = description.lowercase()
+            return "chat not found" in lower ||
+                "not a member" in lower ||
+                "not enough rights" in lower ||
+                "have no rights" in lower ||
+                "chat_write_forbidden" in lower ||
+                "kicked" in lower ||
+                "bot was blocked" in lower ||
+                "user is deactivated" in lower
+        }
 
         private fun isAccessOrChatError(httpStatus: Int, description: String): Boolean {
             if (httpStatus == 403) return true
@@ -949,7 +1176,9 @@ class TelegramRepository {
             return "chat not found" in lower ||
                 "not a member" in lower ||
                 "not enough rights" in lower ||
-                "kicked" in lower
+                "have no rights" in lower ||
+                "kicked" in lower ||
+                "polls" in lower
         }
 
         fun formatMembershipStatus(rawStatus: String): String = when (rawStatus.lowercase()) {
@@ -1000,6 +1229,8 @@ class TelegramRepository {
                         "Make sure this exact bot is added as an Admin in the group/channel, send one message there, then tap Discover Groups to pick the exact Chat ID."
                     )
                 }
+            } else if ("poll" in safeDesc.lowercase() && ("right" in safeDesc.lowercase() || "can't send" in safeDesc.lowercase() || "restricted" in safeDesc.lowercase())) {
+                hints.add("Enable 'Send Polls' permission for the bot in group settings, or switch Telegram Upload Format to 'Formatted Text'.")
             } else if (isAccessOrChatError(httpStatus, safeDesc) && botHandle != null) {
                 hints.add("Ensure $botHandle is an Admin with permission to post messages and polls in that group/channel.")
             }

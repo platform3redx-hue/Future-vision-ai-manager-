@@ -555,4 +555,201 @@ class PolicyAndWorkflowUnitTest {
         assertEquals("9:30 AM", com.example.model.AssistantDefaults.formatIstShortTime(rolledEpoch))
         assertEquals("9:30", com.example.model.AssistantDefaults.formatIstSpeechTime(rolledEpoch))
     }
+
+    @Test
+    fun mcqJsonParser_repairsFencedSmartQuotesTrailingCommasAndDeduplicates() {
+        val messy = """
+            Here are your MCQs:
+            ```json
+            {
+              "topic": "Mechanics",
+              "extractedConcepts": "Newton laws, force, inertia",
+              "items": [
+                {
+                  "question": "1. What is the “SI unit” of force?",
+                  "options": ["A) Joule", "B) Newton", "C) Watt", "D) Pascal",],
+                  "answer": "B",
+                  "explanation": "Force = mass × acceleration.",
+                },
+                {
+                  "question": "Q2. What is the SI unit of force?!",
+                  "options": ["Joule", "Newton", "Watt", "Pascal"],
+                  "correct_option_index": 1,
+                  "reason": "Duplicate question should be removed."
+                },
+                {
+                  "q": "Unit of work?",
+                  "choices": ["Joule", "Newton", "Kelvin", "Ampere"],
+                  "correctOptionId": 0,
+                  "solution": "Work is measured in Joules.",
+                },
+              ],
+            }
+            ```
+        """.trimIndent()
+
+        val draft = com.example.data.McqJsonParser.parseQuizDraft(messy, "Fallback")
+        assertEquals("Mechanics", draft.topicTitle)
+        assertEquals(2, draft.items.size)
+        assertEquals("Newton", draft.items[0].options[draft.items[0].correctOptionIndex])
+        assertEquals("Joule", draft.items[1].options[draft.items[1].correctOptionIndex])
+        assertTrue(draft.extractedConcepts.contains("Newton laws"))
+
+        val merged = com.example.data.McqJsonParser.mergeAndDeduplicate(
+            drafts = listOf(draft, draft),
+            fallbackTitle = "Fallback",
+            numberWise = true
+        )
+        assertEquals(2, merged.items.size)
+        assertTrue(merged.items[0].question.startsWith("1. "))
+        assertTrue(merged.items[1].question.startsWith("2. "))
+    }
+
+    @Test
+    fun mcqJsonParser_salvagesTruncatedJsonAndParsesPlainTextFallback() {
+        val truncated = """
+            {"topicTitle":"Optics","questions":[
+              {"question":"Speed of light in vacuum?","options":["3x10^8 m/s","3x10^6 m/s"],"correctOptionIndex":0,"explanation":"Constant c"},
+              {"question":"Convex lens converges rays?","options":["True","False"],"correctOptionIndex":0,"explanation":"Converging"},
+              {"question":"Cut off mid stre
+        """.trimIndent()
+        val salvaged = com.example.data.McqJsonParser.parseQuizDraft(truncated, "Optics Fallback")
+        assertEquals(2, salvaged.items.size)
+        assertEquals("Optics Fallback", salvaged.topicTitle)
+
+        val plainText = """
+            1. Chemical symbol of Sodium?
+            A) So
+            B) Na
+            C) Sd
+            D) S
+            Answer: B
+            Explanation: From Latin Natrium.
+
+            Q2. Gas used in photosynthesis?
+            (A) Oxygen
+            (B) Carbon dioxide
+            (C) Nitrogen
+            (D) Argon
+            Ans: B
+        """.trimIndent()
+        val fromText = com.example.data.McqJsonParser.parseQuizDraft(plainText, "Chemistry")
+        assertEquals(2, fromText.items.size)
+        assertEquals("Na", fromText.items[0].options[fromText.items[0].correctOptionIndex])
+        assertEquals("Carbon dioxide", fromText.items[1].options[fromText.items[1].correctOptionIndex])
+    }
+
+    @Test
+    fun mcqJsonParser_sanitizesTelegramPollLimitsAndRemovesDuplicateOptions() {
+        val dirty = McqItem(
+            question = "Q".repeat(350),
+            options = listOf(
+                "Alpha",
+                "alpha", // duplicate ignoring case
+                "   ",   // blank
+                "B".repeat(130),
+                "C", "D", "E", "F", "G", "H", "I", "J", "K"
+            ),
+            correctOptionIndex = 3, // points to "BBB..."
+            explanation = "E".repeat(260)
+        )
+        val clean = com.example.data.McqJsonParser.sanitizeForTelegramPoll(dirty)!!
+        assertTrue(clean.question.length <= 300)
+        assertTrue(clean.options.size in 2..10)
+        assertTrue(clean.options.all { it.length in 1..100 })
+        assertEquals(clean.options.size, clean.options.map { it.lowercase() }.toSet().size)
+        assertTrue(clean.options[clean.correctOptionIndex].startsWith("BBB"))
+        assertTrue(clean.explanation.length <= 200)
+    }
+
+    @Test
+    fun telegramMessageFormatter_escapesHtmlAndChunks20QuestionsUnder4096() {
+        assertEquals("&lt;b&gt;a &amp; b&lt;/b&gt;", com.example.data.TelegramMessageFormatter.escapeHtml("<b>a & b</b>"))
+
+        val items = (1..20).map { i ->
+            McqItem(
+                question = "$i. Compare x < y & evaluate ${"detail ".repeat(35)}",
+                options = listOf("x < y", "x > y", "x == y & z", "None"),
+                correctOptionIndex = i % 4,
+                explanation = "Check inequality < 0 & sign rule."
+            )
+        }
+        val chunks = com.example.data.TelegramMessageFormatter.formatQuizAsMessageChunks("Math <Ch 1> & Algebra", items)
+        assertTrue(chunks.size >= 2)
+        assertTrue(chunks.all { it.htmlText.length <= com.example.data.TelegramMessageFormatter.TELEGRAM_MESSAGE_LIMIT })
+        assertTrue(chunks.all { it.plainText.length <= com.example.data.TelegramMessageFormatter.TELEGRAM_MESSAGE_LIMIT })
+        // Every question index 0..19 appears once with no dropped or split items
+        assertEquals((0 until 20).toList(), chunks.flatMap { it.itemIndices })
+        assertTrue(chunks.first().htmlText.contains("Math &lt;Ch 1&gt; &amp; Algebra"))
+        assertTrue(chunks.first().htmlText.contains("x &lt; y"))
+
+        val keyChunks = com.example.data.TelegramMessageFormatter.formatAnswerKeyChunks("Math <Ch 1>", items)
+        assertEquals((0 until 20).toList(), keyChunks.flatMap { it.itemIndices })
+        assertTrue(keyChunks.all { it.htmlText.length <= com.example.data.TelegramMessageFormatter.TELEGRAM_MESSAGE_LIMIT })
+    }
+
+    @Test
+    fun scheduledJobRecord_persistsQuizPublishModeAndDefaultsLegacyJson() {
+        val moshi = com.squareup.moshi.Moshi.Builder()
+            .addLast(com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory())
+            .build()
+        val adapter = moshi.adapter(com.example.model.ScheduledJobRecord::class.java)
+        val formattedJob = com.example.model.ScheduledJobRecord(
+            id = "job-fmt",
+            type = com.example.model.ScheduledJobType.MCQ_QUIZ,
+            title = "Chemistry Quiz",
+            targetChatId = "-1003710793935",
+            scheduledAtEpochMs = 1_700_000_000_000L,
+            autoSendSkipApproval = true,
+            status = com.example.model.ScheduledJobStatus.SCHEDULED,
+            quizTopicTitle = "Atoms",
+            quizPublishMode = com.example.model.QuizPublishMode.FORMATTED_MESSAGES.name
+        )
+        val roundTripped = adapter.fromJson(adapter.toJson(formattedJob))
+        assertEquals(com.example.model.QuizPublishMode.FORMATTED_MESSAGES.name, roundTripped?.quizPublishMode)
+
+        val legacyJson = """
+            {
+              "id": "job-legacy",
+              "type": "MCQ_QUIZ",
+              "title": "Legacy Quiz",
+              "targetChatId": "-1003710793935",
+              "scheduledAtEpochMs": 1700000000000,
+              "autoSendSkipApproval": false,
+              "status": "SCHEDULED"
+            }
+        """.trimIndent()
+        val legacyDecoded = adapter.fromJson(legacyJson)
+        assertEquals(com.example.model.QuizPublishMode.NATIVE_POLLS.name, legacyDecoded?.quizPublishMode)
+    }
+
+    @Test
+    fun telegramRepository_classifiesFatalErrorsEntityErrorsAndPollPermissionHint() {
+        assertTrue(TelegramRepository.isFatalChatOrAuthFailure(401, "Unauthorized"))
+        assertTrue(TelegramRepository.isFatalChatOrAuthFailure(403, "Forbidden: bot was kicked"))
+        assertTrue(TelegramRepository.isFatalChatOrAuthFailure(400, "Bad Request: chat not found"))
+        assertTrue(TelegramRepository.isFatalChatOrAuthFailure(400, "Bad Request: not enough rights to send text messages"))
+        assertFalse(TelegramRepository.isFatalChatOrAuthFailure(429, "Too Many Requests: retry after 5"))
+        assertFalse(TelegramRepository.isFatalChatOrAuthFailure(500, "Internal Server Error"))
+
+        assertTrue(TelegramRepository.isEntityParseFailureMessage("Bad Request: can't parse entities: Unsupported start tag \"tg-spoiler\""))
+        assertTrue(TelegramRepository.isEntityParseFailureMessage("can't find end of the entity"))
+        assertFalse(TelegramRepository.isEntityParseFailureMessage("Bad Request: chat not found"))
+
+        val pollRightsHint = TelegramRepository.formatTelegramError(
+            operation = "Quiz poll publish",
+            httpStatus = 400,
+            telegramErrorCode = 400,
+            rawDescription = "Bad Request: not enough rights to send polls to the chat"
+        )
+        assertTrue(pollRightsHint.contains("Send Polls"))
+        assertTrue(pollRightsHint.contains("Formatted Text"))
+
+        val longNotice = (1..120).joinToString("\n") { "Paragraph $it: Important announcement for all students with schedule updates." }
+        val chunks = com.example.data.TelegramMessageFormatter.splitPlainTextChunks(longNotice)
+        assertTrue(chunks.size >= 2)
+        assertTrue(chunks.all { it.length <= com.example.data.TelegramMessageFormatter.TELEGRAM_MESSAGE_LIMIT })
+        assertTrue(chunks.first().contains("Paragraph 1:"))
+        assertTrue(chunks.last().contains("Paragraph 120:"))
+    }
 }

@@ -318,10 +318,11 @@ fun ScheduledQueuePanel(
 ) {
     if (jobs.isEmpty()) return
 
-    ElevatedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp)
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = false)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

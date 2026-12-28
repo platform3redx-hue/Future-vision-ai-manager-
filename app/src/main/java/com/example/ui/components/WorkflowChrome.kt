@@ -65,16 +65,25 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.R
 import com.example.data.DiscoveredTelegramGroup
 import com.example.model.WorkflowStage
+import com.example.ui.theme.AuroraTeal
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.EmeraldLuxe
+import com.example.ui.theme.GoldShimmer
 import com.example.ui.theme.MidnightNavy
+import com.example.ui.theme.PearlWhite
+import com.example.ui.theme.SilverMist
+import com.example.ui.theme.VelvetAbyss
 import com.example.viewmodel.ChannelCheckState
 import com.example.viewmodel.GroupDiscoveryState
 
@@ -85,19 +94,27 @@ fun HeroHeaderCard(
     onOpenSettingsSheet: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
-    ElevatedCard(
+    val previewPainter = if (LocalInspectionMode.current) {
+        painterResource(R.drawable.img_hero_banner_luxe_1798462295775)
+    } else null
+
+    Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = 4.dp)
+        color = VelvetAbyss,
+        shadowElevation = 10.dp,
+        border = premiumGlassBorder(accentGold = true)
     ) {
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(176.dp)
+                .height(186.dp)
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_hero_banner_1797250367898),
+            AsyncImage(
+                model = R.drawable.img_hero_banner_luxe_1798462295775,
                 contentDescription = stringResource(R.string.cd_hero_banner),
+                placeholder = previewPainter,
+                error = previewPainter,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
@@ -105,10 +122,23 @@ fun HeroHeaderCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                VelvetAbyss.copy(alpha = 0.86f),
+                                MidnightNavy.copy(alpha = 0.52f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
                         Brush.verticalGradient(
                             colors = listOf(
-                                MidnightNavy.copy(alpha = 0.55f),
-                                MidnightNavy.copy(alpha = 0.92f)
+                                Color.Transparent,
+                                VelvetAbyss.copy(alpha = 0.78f)
                             )
                         )
                     )
@@ -125,48 +155,78 @@ fun HeroHeaderCard(
                     verticalAlignment = Alignment.Top
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "FUTURE VISION",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = Color(0xFF22D3EE)
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
+                        Surface(
+                            shape = RoundedCornerShape(50),
+                            color = ChampagneGold.copy(alpha = 0.14f),
+                            border = BorderStroke(1.dp, ChampagneGold.copy(alpha = 0.42f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(GoldShimmer)
+                                )
+                                Text(
+                                    text = "FUTURE VISION • STUDIO",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = GoldShimmer,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(8.dp))
                         Text(
                             text = "AI Broadcast Manager",
                             style = MaterialTheme.typography.headlineMedium,
-                            color = Color.White,
+                            color = PearlWhite,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
                             text = "Ephemeral Notice & MCQ Studio",
                             style = MaterialTheme.typography.bodySmall,
-                            color = Color(0xFFCBD5E1)
+                            color = SilverMist
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                        IconButton(
-                            onClick = onOpenSettingsSheet,
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                .clickable(onClick = onOpenSettingsSheet)
                                 .testTag("open_settings_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Settings,
                                 contentDescription = "Open Studio Settings",
-                                tint = Color.White
+                                tint = GoldShimmer,
+                                modifier = Modifier.size(21.dp)
                             )
                         }
-                        IconButton(
-                            onClick = onOpenPolicySheet,
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .size(48.dp)
+                                .clip(CircleShape)
+                                .background(Color.White.copy(alpha = 0.08f))
+                                .border(1.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                                .clickable(onClick = onOpenPolicySheet)
                                 .testTag("policy_info_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Outlined.Info,
                                 contentDescription = stringResource(R.string.cd_policy_info),
-                                tint = Color.White
+                                tint = PearlWhite,
+                                modifier = Modifier.size(21.dp)
                             )
                         }
                     }
@@ -179,12 +239,12 @@ fun HeroHeaderCard(
                     HeroPolicyBadge(
                         icon = Icons.Rounded.Memory,
                         label = stringResource(R.string.policy_zero_storage),
-                        tint = Color(0xFF22D3EE)
+                        tint = AuroraTeal
                     )
                     HeroPolicyBadge(
                         icon = Icons.Rounded.Public,
                         label = stringResource(R.string.policy_permanent_tg),
-                        tint = Color(0xFFFBBF24)
+                        tint = ChampagneGold
                     )
                 }
             }
@@ -200,8 +260,8 @@ private fun HeroPolicyBadge(
 ) {
     Surface(
         shape = RoundedCornerShape(50),
-        color = Color.White.copy(alpha = 0.12f),
-        border = androidx.compose.foundation.BorderStroke(1.dp, tint.copy(alpha = 0.45f))
+        color = VelvetAbyss.copy(alpha = 0.56f),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.50f))
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -217,7 +277,7 @@ private fun HeroPolicyBadge(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
-                color = Color.White
+                color = PearlWhite
             )
         }
     }
@@ -240,76 +300,130 @@ fun WorkflowStepper(
     Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
-        border = androidx.compose.foundation.BorderStroke(
-            1.dp,
-            MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)
-        )
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = false)
     ) {
-        Row(
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 10.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            labels.forEachIndexed { index, title ->
-                val isCompleted = index < activeStep || (index == 4 && activeStep == 4)
-                val isCurrent = index == activeStep && activeStep < 4
-                val circleColor by animateColorAsState(
-                    targetValue = when {
-                        isCompleted -> MaterialTheme.colorScheme.tertiary
-                        isCurrent -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.surfaceVariant
-                    },
-                    label = "step_circle"
-                )
-                val textColor = when {
-                    isCompleted -> MaterialTheme.colorScheme.tertiary
-                    isCurrent -> MaterialTheme.colorScheme.primary
-                    else -> MaterialTheme.colorScheme.onSurfaceVariant
-                }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                labels.forEachIndexed { index, _ ->
+                    val isCompleted = index < activeStep || (index == 4 && activeStep == 4)
+                    val isCurrent = index == activeStep && activeStep < 4
+                    val circleColor by animateColorAsState(
+                        targetValue = when {
+                            isCompleted -> EmeraldLuxe
+                            isCurrent -> ChampagneGold
+                            else -> MaterialTheme.colorScheme.surfaceVariant
+                        },
+                        label = "step_circle"
+                    )
 
-                Column(
-                    modifier = Modifier.weight(1f),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
                     Box(
                         modifier = Modifier
-                            .size(26.dp)
+                            .size(if (isCurrent) 30.dp else 26.dp)
                             .clip(CircleShape)
-                            .background(circleColor),
+                            .background(
+                                if (isCurrent) ChampagneGold.copy(alpha = 0.18f) else Color.Transparent
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (isCompleted) {
-                            Icon(
-                                imageVector = Icons.Rounded.Check,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onTertiary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        } else {
-                            Text(
-                                text = "${index + 1}",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isCurrent) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                }
-                            )
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(circleColor)
+                                .border(
+                                    width = if (isCurrent) 1.5.dp else 1.dp,
+                                    color = when {
+                                        isCurrent -> GoldShimmer
+                                        isCompleted -> EmeraldLuxe
+                                        else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                                    },
+                                    shape = CircleShape
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isCompleted) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onTertiary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            } else {
+                                Text(
+                                    text = "${index + 1}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isCurrent) {
+                                        MaterialTheme.colorScheme.onPrimary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
+                                )
+                            }
                         }
                     }
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = title,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = if (isCurrent || isCompleted) FontWeight.SemiBold else FontWeight.Normal,
-                        color = textColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+
+                    if (index < labels.lastIndex) {
+                        val lineActive = index < activeStep
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(2.dp)
+                                .padding(horizontal = 4.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(
+                                    if (lineActive) {
+                                        Brush.horizontalGradient(listOf(EmeraldLuxe, ChampagneGold))
+                                    } else {
+                                        Brush.horizontalGradient(
+                                            listOf(
+                                                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f),
+                                                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                            )
+                                        )
+                                    }
+                                )
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                labels.forEachIndexed { index, title ->
+                    val isCompleted = index < activeStep || (index == 4 && activeStep == 4)
+                    val isCurrent = index == activeStep && activeStep < 4
+                    val textColor = when {
+                        isCompleted -> EmeraldLuxe
+                        isCurrent -> GoldShimmer
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Box(
+                        modifier = Modifier.weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = title,
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isCurrent || isCompleted) FontWeight.Bold else FontWeight.Normal,
+                            color = textColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -334,12 +448,11 @@ fun TelegramChannelCard(
     enabled: Boolean,
     modifier: Modifier = Modifier
 ) {
-    OutlinedCard(
+    Surface(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
-        colors = CardDefaults.outlinedCardColors(
-            containerColor = MaterialTheme.colorScheme.surface
-        )
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = false)
     ) {
         Column(
             modifier = Modifier.padding(16.dp),

@@ -32,12 +32,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.ui.theme.AuroraTeal
+import com.example.ui.theme.BurnishedGold
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.GoldShimmer
+import com.example.ui.theme.MidnightVelvet
+import com.example.ui.theme.PearlWhite
+import com.example.ui.theme.RoyalIndigoDeep
+import com.example.ui.theme.SilverMist
+import com.example.ui.theme.VelvetAbyss
 import kotlinx.coroutines.delay
 
 @Composable
@@ -67,9 +75,9 @@ fun BrandedSplashOverlay(
                 .background(
                     Brush.verticalGradient(
                         colors = listOf(
-                            Color(0xFF0D1E4D),
-                            Color(0xFF081331),
-                            Color(0xFF050B1C)
+                            RoyalIndigoDeep,
+                            MidnightVelvet,
+                            VelvetAbyss
                         )
                     )
                 ),
@@ -82,18 +90,18 @@ fun BrandedSplashOverlay(
             ) {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
-                    color = Color(0xFF081331),
+                    color = VelvetAbyss,
                     border = BorderStroke(
                         width = 1.5.dp,
                         brush = Brush.linearGradient(
                             colors = listOf(
-                                Color(0xFFFBBF24),
-                                Color(0xFFF59E0B),
-                                Color(0xFF22D3EE)
+                                GoldShimmer,
+                                ChampagneGold,
+                                AuroraTeal
                             )
                         )
                     ),
-                    shadowElevation = 12.dp,
+                    shadowElevation = 14.dp,
                     modifier = Modifier
                         .size(124.dp)
                         .scale(emblemScale.value)
@@ -113,7 +121,7 @@ fun BrandedSplashOverlay(
                 Text(
                     text = "FUTURE VISION",
                     style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFFFBBF24),
+                    color = GoldShimmer,
                     fontWeight = FontWeight.Bold
                 )
 
@@ -122,21 +130,22 @@ fun BrandedSplashOverlay(
                 Text(
                     text = "AI Manager",
                     style = MaterialTheme.typography.displaySmall,
-                    color = Color.White
+                    color = PearlWhite
                 )
 
                 Spacer(modifier = Modifier.height(10.dp))
 
                 Box(
                     modifier = Modifier
-                        .width(64.dp)
+                        .width(68.dp)
                         .height(3.dp)
                         .clip(RoundedCornerShape(50))
                         .background(
                             Brush.horizontalGradient(
                                 colors = listOf(
-                                    Color(0xFFF59E0B),
-                                    Color(0xFFFBBF24)
+                                    BurnishedGold,
+                                    GoldShimmer,
+                                    AuroraTeal
                                 )
                             )
                         )
@@ -147,7 +156,7 @@ fun BrandedSplashOverlay(
                 Text(
                     text = "Ephemeral Notices • Permanent Telegram",
                     style = MaterialTheme.typography.bodySmall,
-                    color = Color(0xFFCBD5E1)
+                    color = SilverMist
                 )
             }
         }

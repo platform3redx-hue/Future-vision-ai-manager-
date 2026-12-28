@@ -3,7 +3,7 @@
 
     <style name="Theme.FutureVision.Splash" parent="Theme.FutureVision">
         <item name="android:windowBackground">@drawable/splash_background</item>
-        <item name="android:statusBarColor">#081331</item>
-        <item name="android:navigationBarColor">#081331</item>
+        <item name="android:statusBarColor">#060A17</item>
+        <item name="android:navigationBarColor">#060A17</item>
     </style>
 </resources>

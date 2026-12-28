@@ -51,6 +51,7 @@ data class ScheduledJobRecord(
     // Quiz fields
     val quizTopicTitle: String = "",
     val quizItems: List<ScheduledMcqItemPayload> = emptyList(),
+    val quizPublishMode: String = QuizPublishMode.NATIVE_POLLS.name,
     // Poster fields (base64 JPEG/PNG kept compact for DataStore safety)
     val posterBase64: String? = null,
     val posterMimeType: String = "image/jpeg",

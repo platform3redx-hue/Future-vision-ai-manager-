@@ -2,39 +2,58 @@ package com.example.ui.theme
 
 import androidx.compose.ui.graphics.Color
 
-// Brand & Editorial Midnight Studio Palette
-val MidnightNavy = Color(0xFF081331)
-val DeepObsidian = Color(0xFF070D1F)
-val SlateSurfaceDark = Color(0xFF101B36)
-val SlateContainerDark = Color(0xFF172549)
-val SlateOutlineDark = Color(0xFF2B3D6B)
+// ── Signature Luxury Midnight Velvet & Champagne Gold Palette ──
+val VelvetAbyss = Color(0xFF060A17)
+val MidnightVelvet = Color(0xFF0B1124)
+val MidnightNavy = Color(0xFF0B1124) // Kept for shared component imports
+val RoyalIndigoDeep = Color(0xFF101938)
+val RoyalSlateGlass = Color(0xFF141E3B)
+val ElevatedIndigo = Color(0xFF1C2950)
+val LuminousBorder = Color(0xFF334778)
+val SoftGoldBorder = Color(0xFF6B5630)
 
-val CoolAlabaster = Color(0xFFF4F7FB)
-val CrispWhite = Color(0xFFFFFFFF)
-val SoftIceContainer = Color(0xFFE9EFF8)
-val SubtleBorderLight = Color(0xFFD0DCEB)
+// Primary Accent: Brushed Champagne Gold
+val ChampagneGold = Color(0xFFE6B566)
+val BurnishedGold = Color(0xFFC08E3B)
+val GoldShimmer = Color(0xFFF6D58E)
+val GoldGlowContainer = Color(0xFF312410)
+val GoldInkLight = Color(0xFFFDE9BC)
+val GoldInkDark = Color(0xFF231500)
 
-val ElectricCyan = Color(0xFF0891B2)
-val LuminousCyan = Color(0xFF22D3EE)
-val CyanContainerLight = Color(0xFFCFFAFE)
-val CyanContainerDark = Color(0xFF0E3A4C)
+// Secondary Accent: Aurora Teal
+val AuroraTeal = Color(0xFF2DD4BF)
+val DeepAuroraTeal = Color(0xFF0F766E)
+val AuroraContainerDark = Color(0xFF0D3236)
+val AuroraInkLight = Color(0xFFCCFBF1)
+val AuroraInkDark = Color(0xFF042F2E)
 
-val WarmAmber = Color(0xFFD97706)
-val BrightAmber = Color(0xFFFBBF24)
-val AmberContainerLight = Color(0xFFFEF3C7)
-val AmberContainerDark = Color(0xFF3F2B08)
+// Tertiary Accent: Emerald Verified
+val EmeraldLuxe = Color(0xFF34D399)
+val EmeraldDeep = Color(0xFF059669)
+val EmeraldContainerDark = Color(0xFF0A2E25)
+val EmeraldInkLight = Color(0xFFD1FAE5)
+val EmeraldInkDark = Color(0xFF022C22)
 
-val EmeraldVerified = Color(0xFF059669)
-val EmeraldBright = Color(0xFF34D399)
+// Error: Velvet Rose Crimson
+val RoseCrimson = Color(0xFFFB7185)
+val RoseCrimsonDeep = Color(0xFFBE123C)
+val RoseContainerDark = Color(0xFF3A1220)
+val RoseInkLight = Color(0xFFFFE4E6)
+val RoseInkDark = Color(0xFF4C0519)
+
+// Typography Inks (Dark Studio)
+val PearlWhite = Color(0xFFF8FAFC)
+val SilverMist = Color(0xFFAEBBD4)
+
+// Refined Warm Ivory Light Palette (fallback if light theme is requested)
+val WarmIvory = Color(0xFFF7F4EE)
+val IvorySurface = Color(0xFFFFFDF9)
+val WarmStoneVariant = Color(0xFFEDE7DC)
+val WarmBorderLight = Color(0xFFD5CCB8)
+val RoyalGoldLight = Color(0xFF9A6B1C)
+val GoldContainerLight = Color(0xFFFAEDD0)
+val InkPrimaryLight = Color(0xFF141B2D)
+val InkSecondaryLight = Color(0xFF4F5D78)
+val AuroraContainerLight = Color(0xFFCCFBF1)
 val EmeraldContainerLight = Color(0xFFD1FAE5)
-val EmeraldContainerDark = Color(0xFF0B3B2B)
-
-val CrimsonError = Color(0xFFDC2626)
-val CrimsonLight = Color(0xFFF87171)
-val CrimsonContainerLight = Color(0xFFFEE2E2)
-val CrimsonContainerDark = Color(0xFF451218)
-
-val InkPrimary = Color(0xFF0B132B)
-val InkSecondary = Color(0xFF475569)
-val LightInkPrimary = Color(0xFFF1F5F9)
-val LightInkSecondary = Color(0xFF94A3B8)
+val RoseContainerLight = Color(0xFFFFE4E6)

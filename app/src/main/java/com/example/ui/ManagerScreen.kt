@@ -8,9 +8,13 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -25,8 +29,10 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Assessment
@@ -35,11 +41,9 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SegmentedButton
-import androidx.compose.material3.SegmentedButtonDefaults
-import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,10 +55,14 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -73,10 +81,15 @@ import com.example.ui.components.PublishFailedCard
 import com.example.ui.components.PublishedClearedCard
 import com.example.ui.components.PublishingStageCard
 import com.example.ui.components.ScheduledQueuePanel
+import com.example.ui.components.StudioAtmosphericBackdrop
 import com.example.ui.components.StudioSettingsModalSheet
 import com.example.ui.components.TelegramChannelCard
 import com.example.ui.components.TemporaryPreviewCard
 import com.example.ui.components.WorkflowStepper
+import com.example.ui.components.premiumGlassBorder
+import com.example.ui.theme.BurnishedGold
+import com.example.ui.theme.ChampagneGold
+import com.example.ui.theme.GoldInkDark
 import com.example.data.TelegramConfig
 import com.example.viewmodel.ManagerViewModel
 import com.example.viewmodel.StudioTab
@@ -99,8 +112,9 @@ fun ManagerScreen(
     val isGeneratingPoster by viewModel.isGeneratingPoster.collectAsStateWithLifecycle()
     val isEnhancingPoster by viewModel.isEnhancingPoster.collectAsStateWithLifecycle()
     val posterError by viewModel.posterError.collectAsStateWithLifecycle()
-    val quizSourceImage by viewModel.quizSourceImage.collectAsStateWithLifecycle()
+    val quizSourceImages by viewModel.quizSourceImages.collectAsStateWithLifecycle()
     val isLoadingSourceImage by viewModel.isLoadingSourceImage.collectAsStateWithLifecycle()
+    val sourceImageLoadProgress by viewModel.sourceImageLoadProgress.collectAsStateWithLifecycle()
     val sourceImageError by viewModel.sourceImageError.collectAsStateWithLifecycle()
     val selectedGalleryMedia by viewModel.selectedGalleryMedia.collectAsStateWithLifecycle()
     val isLoadingGalleryMedia by viewModel.isLoadingGalleryMedia.collectAsStateWithLifecycle()
@@ -159,17 +173,28 @@ fun ManagerScreen(
         viewModel.consumeToastMessage()
     }
 
-    val quizImagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri ->
-        if (uri != null) {
-            viewModel.attachQuizSourceImage(uri)
+    val quizGalleryPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.attachQuizSourceImages(uris)
         }
     }
-    val launchQuizImagePicker: () -> Unit = {
-        quizImagePickerLauncher.launch(
+    val launchQuizGalleryPicker: () -> Unit = {
+        quizGalleryPickerLauncher.launch(
             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
         )
+    }
+
+    val quizFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            viewModel.attachQuizSourceImages(uris)
+        }
+    }
+    val launchQuizFolderPicker: () -> Unit = {
+        quizFolderPickerLauncher.launch(arrayOf("image/*"))
     }
 
     val galleryMediaPickerLauncher = rememberLauncherForActivityResult(
@@ -248,18 +273,19 @@ fun ManagerScreen(
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        contentWindowInsets = WindowInsets.safeDrawing,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .imePadding()
-        ) {
-        BoxWithConstraints(
+    StudioAtmosphericBackdrop {
+        Scaffold(
+            containerColor = Color.Transparent,
+            contentWindowInsets = WindowInsets.safeDrawing,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) }
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+                    .imePadding()
+            ) {
+            BoxWithConstraints(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.TopCenter
         ) {
@@ -332,8 +358,9 @@ fun ManagerScreen(
                                 isGeneratingPoster = isGeneratingPoster,
                                 isEnhancingPoster = isEnhancingPoster,
                                 posterErrorInfo = posterError,
-                                quizSourceImage = quizSourceImage,
+                                quizSourceImages = quizSourceImages,
                                 isLoadingSourceImage = isLoadingSourceImage,
+                                sourceImageLoadProgress = sourceImageLoadProgress,
                                 sourceImageError = sourceImageError,
                                 selectedGalleryMedia = selectedGalleryMedia,
                                 isLoadingGalleryMedia = isLoadingGalleryMedia,
@@ -343,7 +370,8 @@ fun ManagerScreen(
                                 hasCustomBotApiUrl = hasCustomBotApiUrl,
                                 hasWebhookConfigured = hasWebhookConfigured,
                                 onOpenSettingsSheet = { showSettingsSheet = true },
-                                onPickQuizImage = launchQuizImagePicker,
+                                onPickQuizImagesGallery = launchQuizGalleryPicker,
+                                onPickQuizImagesFolder = launchQuizFolderPicker,
                                 onPickGalleryMedia = launchGalleryMediaPicker,
                                 onDownloadPoster = launchPosterDownload,
                                 onRequestDiscard = { showDiscardDialog = true },
@@ -418,8 +446,9 @@ fun ManagerScreen(
                                         isGeneratingPoster = isGeneratingPoster,
                                         isEnhancingPoster = isEnhancingPoster,
                                         posterErrorInfo = posterError,
-                                        quizSourceImage = quizSourceImage,
+                                        quizSourceImages = quizSourceImages,
                                         isLoadingSourceImage = isLoadingSourceImage,
+                                        sourceImageLoadProgress = sourceImageLoadProgress,
                                         sourceImageError = sourceImageError,
                                         selectedGalleryMedia = selectedGalleryMedia,
                                         isLoadingGalleryMedia = isLoadingGalleryMedia,
@@ -429,7 +458,8 @@ fun ManagerScreen(
                                         hasCustomBotApiUrl = hasCustomBotApiUrl,
                                         hasWebhookConfigured = hasWebhookConfigured,
                                         onOpenSettingsSheet = { showSettingsSheet = true },
-                                        onPickQuizImage = launchQuizImagePicker,
+                                        onPickQuizImagesGallery = launchQuizGalleryPicker,
+                                        onPickQuizImagesFolder = launchQuizFolderPicker,
                                         onPickGalleryMedia = launchGalleryMediaPicker,
                                         onDownloadPoster = launchPosterDownload,
                                         onRequestDiscard = { showDiscardDialog = true },
@@ -478,6 +508,7 @@ fun ManagerScreen(
             onRemoveAttachedNote = viewModel::removeAssistantNote,
             onSubmitTextCommand = viewModel::submitAssistantCommand
         )
+        }
         }
     }
 
@@ -528,34 +559,79 @@ private fun StudioTabSwitcher(
     trackedCount: Int,
     onSelectTab: (StudioTab) -> Unit
 ) {
-    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-        StudioTab.entries.forEachIndexed { index, tab ->
-            val labelText = if (tab == StudioTab.CHECK_DETAILS && trackedCount > 0) {
-                "${tab.label} ($trackedCount)"
-            } else {
-                tab.label
-            }
-            SegmentedButton(
-                selected = activeTab == tab,
-                onClick = { onSelectTab(tab) },
-                shape = SegmentedButtonDefaults.itemShape(
-                    index = index,
-                    count = StudioTab.entries.size
-                ),
-                icon = {
-                    Icon(
-                        imageVector = if (tab == StudioTab.BROADCAST) {
-                            Icons.Rounded.AutoAwesome
-                        } else {
-                            Icons.Rounded.Assessment
-                        },
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+        border = premiumGlassBorder(accentGold = false)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioTab.entries.forEach { tab ->
+                val isSelected = activeTab == tab
+                val contentColor by animateColorAsState(
+                    targetValue = if (isSelected) GoldInkDark else MaterialTheme.colorScheme.onSurfaceVariant,
+                    label = "tab_content_color"
+                )
+                val labelText = if (tab == StudioTab.CHECK_DETAILS && trackedCount > 0) {
+                    "${tab.label} ($trackedCount)"
+                } else {
+                    tab.label
+                }
+                val tabModifier = if (isSelected) {
+                    Modifier.background(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(ChampagneGold, BurnishedGold)
+                        ),
+                        shape = RoundedCornerShape(16.dp)
                     )
-                },
-                modifier = Modifier.testTag("tab_${tab.name.lowercase()}")
-            ) {
-                Text(labelText, maxLines = 1)
+                } else {
+                    Modifier.background(
+                        color = Color.Transparent,
+                        shape = RoundedCornerShape(16.dp)
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .then(tabModifier)
+                        .clickable { onSelectTab(tab) }
+                        .testTag("tab_${tab.name.lowercase()}"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center,
+                        modifier = Modifier.padding(horizontal = 10.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (tab == StudioTab.BROADCAST) {
+                                Icons.Rounded.AutoAwesome
+                            } else {
+                                Icons.Rounded.Assessment
+                            },
+                            contentDescription = null,
+                            tint = contentColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = labelText,
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                            color = contentColor,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
         }
     }
@@ -571,8 +647,9 @@ private fun WorkflowStageContent(
     isGeneratingPoster: Boolean,
     isEnhancingPoster: Boolean,
     posterErrorInfo: PosterErrorInfo?,
-    quizSourceImage: com.example.model.QuizSourceImage?,
+    quizSourceImages: List<com.example.model.QuizSourceImage>,
     isLoadingSourceImage: Boolean,
+    sourceImageLoadProgress: String?,
     sourceImageError: String?,
     selectedGalleryMedia: SelectedGalleryMedia?,
     isLoadingGalleryMedia: Boolean,
@@ -582,7 +659,8 @@ private fun WorkflowStageContent(
     hasCustomBotApiUrl: Boolean,
     hasWebhookConfigured: Boolean,
     onOpenSettingsSheet: () -> Unit,
-    onPickQuizImage: () -> Unit,
+    onPickQuizImagesGallery: () -> Unit,
+    onPickQuizImagesFolder: () -> Unit,
     onPickGalleryMedia: () -> Unit,
     onDownloadPoster: (GeneratedPoster) -> Unit,
     onRequestDiscard: () -> Unit,
@@ -603,8 +681,9 @@ private fun WorkflowStageContent(
                     isGeneratingPoster = isGeneratingPoster,
                     isEnhancingPoster = isEnhancingPoster,
                     posterErrorInfo = posterErrorInfo,
-                    quizSourceImage = quizSourceImage,
+                    quizSourceImages = quizSourceImages,
                     isLoadingSourceImage = isLoadingSourceImage,
+                    sourceImageLoadProgress = sourceImageLoadProgress,
                     sourceImageError = sourceImageError,
                     selectedGalleryMedia = selectedGalleryMedia,
                     isLoadingGalleryMedia = isLoadingGalleryMedia,
@@ -623,8 +702,10 @@ private fun WorkflowStageContent(
                     onDownloadPosterClick = onDownloadPoster,
                     onApprovePosterClick = viewModel::approveNoticeWithPoster,
                     onRemovePosterClick = viewModel::removeNoticePoster,
-                    onPickQuizImageClick = onPickQuizImage,
-                    onRemoveQuizImageClick = viewModel::removeQuizSourceImage,
+                    onPickQuizImagesGalleryClick = onPickQuizImagesGallery,
+                    onPickQuizImagesFolderClick = onPickQuizImagesFolder,
+                    onRemoveQuizImageByIdClick = viewModel::removeQuizSourceImageById,
+                    onClearAllQuizImagesClick = viewModel::clearAllQuizSourceImages,
                     onPickGalleryMediaClick = onPickGalleryMedia,
                     onRemoveGalleryMediaClick = viewModel::removeGalleryMedia,
                     onGalleryCaptionChange = viewModel::updateGalleryCaption,
@@ -643,7 +724,10 @@ private fun WorkflowStageContent(
             }
 
             is WorkflowStage.Generating -> {
-                GeneratingStageCard(contentType = currentStage.contentType)
+                GeneratingStageCard(
+                    contentType = currentStage.contentType,
+                    batchProgress = currentStage.batchProgress
+                )
             }
 
             is WorkflowStage.TemporaryPreview -> {
@@ -665,6 +749,9 @@ private fun WorkflowStageContent(
                     onUpdateNotice = viewModel::updateNoticeDraftInMemory,
                     onUpdateMcq = viewModel::updateMcqItemInMemory,
                     onRemoveMcq = viewModel::removeMcqItemInMemory,
+                    onSelectQuizPublishMode = viewModel::selectQuizPublishMode,
+                    onRetryQuizItem = viewModel::retrySingleMcqItem,
+                    onRetryFailedBatch = viewModel::retryFailedNotesBatch,
                     onUpdateGalleryCaption = viewModel::updateGalleryCaptionInMemory,
                     onUpdateGalleryPhotoSendMode = viewModel::updateGalleryPhotoSendMode,
                     dailyPosterCount = dailyPosterCount,

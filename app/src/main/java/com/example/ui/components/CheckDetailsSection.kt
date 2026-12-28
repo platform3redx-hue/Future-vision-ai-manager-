@@ -92,9 +92,10 @@ fun CheckDetailsSection(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Sync Control Card
-        ElevatedCard(
+        Surface(
             shape = MaterialTheme.shapes.large,
-            elevation = CardDefaults.elevatedCardElevation(defaultElevation = 2.dp),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+            border = premiumGlassBorder(accentGold = true),
             modifier = Modifier.fillMaxWidth()
         ) {
             Column(
@@ -581,9 +582,10 @@ private fun StudentLeaderboardCard(
     }
     val cleanHandle = row.username.trim().removePrefix("@").takeIf { it.isNotBlank() }?.let { "@$it" }
 
-    ElevatedCard(
+    Surface(
         shape = MaterialTheme.shapes.medium,
-        elevation = CardDefaults.elevatedCardElevation(defaultElevation = if (expanded) 3.dp else 1.dp),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        border = premiumGlassBorder(accentGold = row.rank in 1..3),
         modifier = Modifier
             .fillMaxWidth()
             .clickable(onClick = onToggleExpand)

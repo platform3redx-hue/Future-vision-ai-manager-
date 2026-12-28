@@ -129,6 +129,7 @@ data class TelegramMessageResult(
 data class SendMessageRequest(
     @Json(name = "chat_id") val chatId: String,
     @Json(name = "text") val text: String,
+    @Json(name = "parse_mode") val parseMode: String? = null,
     @Json(name = "disable_web_page_preview") val disableWebPagePreview: Boolean = true
 )
 
