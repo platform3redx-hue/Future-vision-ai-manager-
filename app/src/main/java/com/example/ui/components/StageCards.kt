@@ -162,6 +162,7 @@ fun ComposeStageCard(
     onScheduleNotice: ((Long, Boolean) -> Unit)? = null,
     onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
     onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
+    onSendDirectNoticeClick: () -> Unit = {},
     onGenerateClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -183,6 +184,7 @@ fun ComposeStageCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = false)
     ) {
         Column(
@@ -191,18 +193,19 @@ fun ComposeStageCard(
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(
-                    text = if (form.contentType == ContentType.GALLERY_MEDIA) {
-                        "1. Share Gallery Photo or Video"
-                    } else {
-                        "1. Draft with AI"
+                    text = when (form.contentType) {
+                        ContentType.GALLERY_MEDIA -> "1. Share Gallery Photo or Video"
+                        ContentType.NOTICE -> "1. Send Text Directly to Group"
+                        ContentType.MCQ_QUIZ -> "1. Draft with AI"
                     },
-                    style = MaterialTheme.typography.headlineSmall
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = if (form.contentType == ContentType.GALLERY_MEDIA) {
-                        "Upload photos or videos directly from your gallery to Telegram with live progress."
-                    } else {
-                        "Generated content opens in temporary memory for your approval before touching Telegram."
+                    text = when (form.contentType) {
+                        ContentType.GALLERY_MEDIA -> "Upload photos or videos directly from your gallery to Telegram with live progress."
+                        ContentType.NOTICE -> "Type your message below and send it straight to the verified Telegram group."
+                        ContentType.MCQ_QUIZ -> "Generated content opens in temporary memory for your approval before touching Telegram."
                     },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -286,7 +289,7 @@ fun ComposeStageCard(
                 label = {
                     Text(
                         when {
-                            form.contentType == ContentType.NOTICE -> "Notice Topic & Key Details"
+                            form.contentType == ContentType.NOTICE -> "Notice / Message Text"
                             quizSourceImages.isNotEmpty() -> "Extra Focus Instructions (Optional)"
                             else -> "MCQ Subject & Focus Areas"
                         }
@@ -295,77 +298,25 @@ fun ComposeStageCard(
                 placeholder = {
                     Text(
                         when {
-                            form.contentType == ContentType.NOTICE -> "e.g., Tomorrow's Physics lecture moved to Auditorium B at 10:30 AM"
+                            form.contentType == ContentType.NOTICE -> "Type your announcement or message to send straight to the group…"
                             quizSourceImages.isNotEmpty() -> "e.g., Focus on formulas or definitions across all notes pages"
                             else -> "e.g., Python decorators, generators, and time complexity"
                         }
                     )
                 },
-                minLines = 3,
-                maxLines = 6,
+                minLines = if (form.contentType == ContentType.NOTICE) 4 else 3,
+                maxLines = 8,
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("topic_prompt_input")
             )
 
             if (form.contentType == ContentType.NOTICE) {
-                OutlinedTextField(
-                    value = form.audience,
-                    onValueChange = onAudienceChange,
-                    singleLine = true,
-                    label = { Text("Target Audience (Optional)") },
-                    placeholder = { Text("e.g., B.Tech Semester 4 / All Students") },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("audience_input")
-                )
-
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Notice Category",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        NoticeCategory.entries.forEach { category ->
-                            FilterChip(
-                                selected = form.noticeCategory == category,
-                                onClick = { onSelectCategory(category) },
-                                label = { Text(category.label) }
-                            )
-                        }
-                    }
-                }
-
-                PosterGeneratorPanel(
-                    selectedModel = form.selectedPosterModel,
-                    posterPrompt = form.posterPrompt,
-                    poster = composerPoster,
-                    isGenerating = isGeneratingPoster,
-                    isEnhancing = isEnhancingPoster,
-                    errorInfo = posterErrorInfo,
-                    dailyPosterCount = dailyPosterCount,
-                    lastPosterProviderLabel = lastPosterProviderLabel,
-                    hasWebhookConfigured = hasWebhookConfigured,
-                    onSchedulePoster = onSchedulePoster,
-                    onSelectModel = onSelectPosterModel,
-                    onPromptChange = onPosterPromptChange,
-                    onEnhancePromptClick = onEnhancePosterPromptClick,
-                    onGenerateClick = onGeneratePosterClick,
-                    onSwitchFallbackModel = onSwitchFallbackPosterModel,
-                    onDownloadPoster = onDownloadPosterClick,
-                    onApprovePoster = onApprovePosterClick,
-                    onRemovePoster = onRemovePosterClick
-                )
-
                 if (onScheduleNotice != null) {
                     InlineScheduleControl(
                         sectionLabel = "Notice",
                         canSchedule = form.topicPrompt.isNotBlank(),
-                        disabledHint = "Enter notice text above or generate a draft first.",
+                        disabledHint = "Enter message text above first.",
                         hasWebhookConfigured = hasWebhookConfigured,
                         onSchedule = onScheduleNotice
                     )
@@ -476,26 +427,44 @@ fun ComposeStageCard(
                 }
             }
 
-            Button(
-                onClick = onGenerateClick,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .testTag("generate_button")
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    modifier = Modifier.size(19.dp)
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = when {
-                        form.contentType == ContentType.NOTICE -> "Generate Temporary Notice"
-                        quizSourceImages.isNotEmpty() -> "Extract & Generate from ${quizSourceImages.size} Photo(s)"
-                        else -> "Generate ${form.quizQuestionCount} Temporary MCQ(s)"
-                    }
-                )
+            if (form.contentType == ContentType.NOTICE) {
+                Button(
+                    onClick = onSendDirectNoticeClick,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("send_direct_notice_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Send,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Send Directly to Group")
+                }
+            } else {
+                Button(
+                    onClick = onGenerateClick,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .testTag("generate_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.AutoAwesome,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (quizSourceImages.isNotEmpty()) {
+                            "Extract & Generate from ${quizSourceImages.size} Photo(s)"
+                        } else {
+                            "Generate ${form.quizQuestionCount} Temporary MCQ(s)"
+                        }
+                    )
+                }
             }
             }
         }
@@ -514,6 +483,7 @@ fun GeneratingStageCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = true)
     ) {
         Column(
@@ -815,6 +785,7 @@ private fun NoticePreviewEditor(
     Surface(
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = false),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -881,29 +852,6 @@ private fun NoticePreviewEditor(
                 modifier = Modifier.fillMaxWidth()
             )
 
-            HorizontalDivider()
-
-            PosterGeneratorPanel(
-                selectedModel = selectedPosterModel,
-                posterPrompt = posterPrompt,
-                poster = notice.poster,
-                isGenerating = isGeneratingPoster,
-                isEnhancing = isEnhancingPoster,
-                errorInfo = posterErrorInfo,
-                dailyPosterCount = dailyPosterCount,
-                lastPosterProviderLabel = lastPosterProviderLabel,
-                hasWebhookConfigured = hasWebhookConfigured,
-                onSchedulePoster = onSchedulePoster,
-                onSelectModel = onSelectPosterModel,
-                onPromptChange = onPosterPromptChange,
-                onEnhancePromptClick = onEnhancePosterPrompt,
-                onGenerateClick = onGeneratePoster,
-                onSwitchFallbackModel = onSwitchFallbackPosterModel,
-                onDownloadPoster = onDownloadPoster,
-                onApprovePoster = onApprovePoster,
-                onRemovePoster = onRemovePoster
-            )
-
             if (onScheduleNotice != null) {
                 InlineScheduleControl(
                     sectionLabel = "Notice",
@@ -917,22 +865,10 @@ private fun NoticePreviewEditor(
             HorizontalDivider()
 
             Text(
-                text = if (notice.poster != null) {
-                    "Telegram Photo + Caption Preview"
-                } else {
-                    "Telegram Message Preview"
-                },
+                text = "Telegram Message Preview",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary
             )
-
-            if (notice.poster != null && telegramText.length > NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT) {
-                Text(
-                    text = "Caption exceeds 1,024 chars — photo will post with a header caption followed immediately by the full notice text.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.secondary
-                )
-            }
 
             Surface(
                 shape = RoundedCornerShape(
@@ -983,6 +919,7 @@ fun PosterGeneratorPanel(
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
         modifier = modifier.fillMaxWidth()
     ) {
@@ -1017,6 +954,7 @@ fun PosterGeneratorPanel(
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                     modifier = Modifier.testTag("poster_daily_counter_badge")
                 ) {
                     Text(
@@ -1341,6 +1279,7 @@ fun ImageToMcqUploadPanel(
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.6f)),
         modifier = modifier.fillMaxWidth()
     ) {
@@ -1361,7 +1300,8 @@ fun ImageToMcqUploadPanel(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Unlimited Notes Photos to MCQ",
-                        style = MaterialTheme.typography.titleSmall
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
                         text = "Unlimited JPEG/PNG/WebP pages • Fast-compressed <= 1100px JPEG q72 & parallel batched (3/batch).",
@@ -1375,6 +1315,7 @@ fun ImageToMcqUploadPanel(
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.3f))
                 ) {
                     Column(
@@ -1540,6 +1481,7 @@ fun ImageToMcqUploadPanel(
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                    contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
                     modifier = Modifier.testTag("compression_summary_badge")
                 ) {
@@ -1669,6 +1611,7 @@ private fun QuizPreviewEditor(
             Surface(
                 shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 border = premiumGlassBorder(accentGold = true),
                 modifier = Modifier.testTag("live_batch_stream_banner")
             ) {
@@ -1721,6 +1664,7 @@ private fun QuizPreviewEditor(
         Surface(
             shape = MaterialTheme.shapes.small,
             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+            contentColor = MaterialTheme.colorScheme.onSurface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
         ) {
             Column(
@@ -1759,6 +1703,7 @@ private fun QuizPreviewEditor(
             Surface(
                 shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.85f),
+                contentColor = MaterialTheme.colorScheme.onErrorContainer,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
             ) {
                 Column(
@@ -1834,7 +1779,8 @@ private fun QuizPreviewEditor(
         }
         Surface(
             shape = MaterialTheme.shapes.small,
-            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+            contentColor = MaterialTheme.colorScheme.onSurface
         ) {
             Row(
                 modifier = Modifier
@@ -1871,6 +1817,7 @@ private fun QuizPreviewEditor(
             Surface(
                 shape = MaterialTheme.shapes.small,
                 color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.65f),
+                contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.35f))
             ) {
                 Column(
@@ -2106,6 +2053,7 @@ fun AdminApprovalCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = true)
     ) {
         Column(
@@ -2219,7 +2167,8 @@ fun AdminApprovalCard(
 
             Surface(
                 shape = MaterialTheme.shapes.medium,
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                contentColor = MaterialTheme.colorScheme.onSurface
             ) {
                 Row(
                     modifier = Modifier
@@ -2248,6 +2197,7 @@ fun AdminApprovalCard(
             Surface(
                 shape = MaterialTheme.shapes.medium,
                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                contentColor = MaterialTheme.colorScheme.onSurface,
                 modifier = Modifier
                     .fillMaxWidth()
                     .clickable { onToggleConfirm(!adminConfirmed) }
@@ -2322,6 +2272,7 @@ fun PublishingStageCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = true)
     ) {
         Column(
@@ -2395,6 +2346,7 @@ fun PublishFailedCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f))
     ) {
         Column(
@@ -2520,6 +2472,7 @@ fun PublishedClearedCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.90f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.50f))
     ) {
         Column(

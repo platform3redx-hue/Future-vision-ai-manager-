@@ -495,7 +495,7 @@ fun ManagerScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(88.dp))
                 }
             }
         }
@@ -569,6 +569,7 @@ private fun StudioTabSwitcher(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.85f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = false)
     ) {
         Row(
@@ -727,6 +728,7 @@ private fun WorkflowStageContent(
                     onScheduleNotice = viewModel::scheduleNoticeJob,
                     onSchedulePoster = viewModel::schedulePosterJob,
                     onScheduleGallery = viewModel::scheduleGalleryJob,
+                    onSendDirectNoticeClick = viewModel::sendDirectNoticeTextToGroup,
                     onGenerateClick = viewModel::generateDraft
                 )
             }

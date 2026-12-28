@@ -399,6 +399,47 @@ class TelegramRepository {
     }
 
     /**
+     * Sends plain text directly to the target Telegram group exactly as written,
+     * splitting safely into <= 4,096 char chunks with automatic rate-limit and migration handling.
+     */
+    suspend fun publishRawTextMessage(
+        targetChatId: String,
+        rawText: String,
+        onChatMigrated: ((String) -> Unit)? = null
+    ): Result<Pair<Long, Int>> = withContext(Dispatchers.IO) {
+        val tokenError = TelegramConfig.botTokenValidationError()
+        if (tokenError != null) {
+            return@withContext Result.failure(IllegalStateException(tokenError))
+        }
+        var activeChatId = TelegramConfig.normalizeAndValidateChatId(targetChatId).getOrElse {
+            return@withContext Result.failure(it)
+        }
+        val cleanText = rawText.trim()
+        if (cleanText.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("Please write a message first."))
+        }
+        val chunks = TelegramMessageFormatter.splitPlainTextChunks(cleanText)
+        var firstMessageId = 0L
+        for ((idx, chunkText) in chunks.withIndex()) {
+            if (idx > 0) kotlinx.coroutines.delay(150L)
+            val chunkRes = sendMessageWith429Retry(
+                initialChatId = activeChatId,
+                text = chunkText,
+                parseMode = null,
+                operation = if (chunks.size > 1) "Direct message (${idx + 1}/${chunks.size})" else "Direct message",
+                onChatMigrated = { migrated ->
+                    activeChatId = migrated
+                    onChatMigrated?.invoke(migrated)
+                }
+            )
+            val msgId = chunkRes.getOrElse { return@withContext Result.failure(it) }
+            if (firstMessageId == 0L) firstMessageId = msgId
+        }
+        Log.i(TAG, "Direct text message sent to Telegram (${chunks.size} chunk(s)).")
+        Result.success(firstMessageId to chunks.size)
+    }
+
+    /**
      * Publishes an approved Notice with an AI-generated poster via Telegram sendPhoto.
      * Preserves the full caption: if it fits within Telegram's 1,024-char photo caption limit,
      * sends it in one message; otherwise sends a clean header caption followed by the full notice text.

@@ -166,6 +166,7 @@ fun StudioSettingsModalSheet(
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                            contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.5f)),
                             modifier = Modifier.weight(1f)
                         ) {
@@ -205,6 +206,7 @@ fun StudioSettingsModalSheet(
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {

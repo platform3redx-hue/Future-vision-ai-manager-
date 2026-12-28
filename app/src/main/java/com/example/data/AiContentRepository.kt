@@ -57,11 +57,10 @@ import kotlin.coroutines.resumeWithException
 
 private const val TAG = "AiContentRepo"
 private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val PRIMARY_MODEL = "gemini-2.5-flash"
-private const val FALLBACK_MODEL = "gemini-2.5-flash-lite"
-private const val SECONDARY_FALLBACK_MODEL = "gemini-4-hydrogen"
-private const val PRIMARY_TIMEOUT_MS = 15_000L
-private const val FALLBACK_TIMEOUT_MS = 15_000L
+private const val PRIMARY_MODEL = "gemini-3.5-flash-lite"
+private const val FALLBACK_MODEL = "gemini-4-hydrogen"
+private const val PRIMARY_TIMEOUT_MS = 18_000L
+private const val FALLBACK_TIMEOUT_MS = 22_000L
 private const val IMAGE_TIMEOUT_MS = 45_000L
 
 data class BatchedQuizGenerationResult(
@@ -162,7 +161,7 @@ class AiContentRepository {
             userPrompt = "ping",
             schema = pingSchema,
             maxOutputTokens = 32,
-            thinkingBudget = 0
+            thinkingLevel = "MINIMAL"
         )
         val startedMs = System.currentTimeMillis()
         val (_, usedModel) = executePayloadsWithFallbackDetailed(
@@ -262,7 +261,7 @@ class AiContentRepository {
         userPrompt: String,
         schema: JSONObject,
         maxOutputTokens: Int,
-        thinkingBudget: Int? = 0
+        thinkingLevel: String? = "MINIMAL"
     ): JSONObject = JSONObject().apply {
         put("systemInstruction", JSONObject().apply {
             put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
@@ -276,9 +275,9 @@ class AiContentRepository {
             put("responseSchema", schema)
             put("maxOutputTokens", maxOutputTokens)
             put("temperature", 0.2)
-            if (thinkingBudget != null) {
+            if (thinkingLevel != null) {
                 put("thinkingConfig", JSONObject().apply {
-                    put("thinkingBudget", thinkingBudget)
+                    put("thinkingLevel", thinkingLevel)
                 })
             }
         })
@@ -369,14 +368,14 @@ class AiContentRepository {
         mimeType: String,
         schema: JSONObject,
         maxOutputTokens: Int,
-        thinkingBudget: Int? = 0
+        thinkingLevel: String? = "MINIMAL"
     ): JSONObject = buildMultiMediaPayload(
         systemInstruction = systemInstruction,
         userPrompt = userPrompt,
         mediaItems = listOf(imageBytes to mimeType),
         schema = schema,
         maxOutputTokens = maxOutputTokens,
-        thinkingBudget = thinkingBudget
+        thinkingLevel = thinkingLevel
     )
 
     private fun buildMultiMediaPayload(
@@ -385,7 +384,7 @@ class AiContentRepository {
         mediaItems: List<Pair<ByteArray, String>>,
         schema: JSONObject,
         maxOutputTokens: Int,
-        thinkingBudget: Int? = 0
+        thinkingLevel: String? = "MINIMAL"
     ): JSONObject = JSONObject().apply {
         put("systemInstruction", JSONObject().apply {
             put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
@@ -408,9 +407,9 @@ class AiContentRepository {
             put("responseSchema", schema)
             put("maxOutputTokens", maxOutputTokens)
             put("temperature", 0.2)
-            if (thinkingBudget != null) {
+            if (thinkingLevel != null) {
                 put("thinkingConfig", JSONObject().apply {
-                    put("thinkingBudget", thinkingBudget)
+                    put("thinkingLevel", thinkingLevel)
                 })
             }
         })
@@ -452,8 +451,7 @@ class AiContentRepository {
 
         val baseChain = listOf(
             Triple(PRIMARY_MODEL, primaryPayload, primaryTimeoutMs),
-            Triple(FALLBACK_MODEL, fallbackPayload, fallbackTimeoutMs),
-            Triple(SECONDARY_FALLBACK_MODEL, stripThinkingConfig(fallbackPayload), fallbackTimeoutMs)
+            Triple(FALLBACK_MODEL, fallbackPayload, fallbackTimeoutMs)
         )
         // Promote the last fast, healthy model to position 0 for instant 0ms-overhead routing.
         val stickyModel = preferredFastModel.get()
@@ -528,7 +526,7 @@ class AiContentRepository {
                     }
                 }
                 val isAuthFailure = e.statusCode in setOf(401, 403)
-                val isModelMissing = e.statusCode == 404
+                val isModelMissing = e.statusCode == 404 || "no longer available" in lower
                 val isQuota = e.statusCode == 429 || "resource_exhausted" in lower || "quota" in lower
                 when {
                     isAuthFailure || isModelMissing -> markSlotCooldown(modelName, activeKey, COOLDOWN_HARD_ERROR_MS)
@@ -557,7 +555,7 @@ class AiContentRepository {
 
         val err = lastError
         val safeMsg = when (err) {
-            is TimeoutCancellationException -> "Request timed out (15s). Tap Retry Now or check your network."
+            is TimeoutCancellationException -> "Request timed out (${PRIMARY_TIMEOUT_MS / 1000}s). Tap Retry Now or check your network."
             is GeminiHttpException -> redactAllKeys(err.message, keyPool)
                 .ifBlank { "Gemini quota/rate limit reached (HTTP ${err.statusCode}). Check your API key in Settings." }
             else -> redactAllKeys(err?.localizedMessage.orEmpty(), keyPool)
@@ -580,14 +578,14 @@ class AiContentRepository {
             userPrompt = userPrompt,
             schema = schema,
             maxOutputTokens = maxOutputTokens,
-            thinkingBudget = 0
+            thinkingLevel = "MINIMAL"
         )
         val fallbackPayload = buildRequestPayload(
             systemInstruction = systemInstruction,
             userPrompt = userPrompt,
             schema = schema,
             maxOutputTokens = maxOutputTokens,
-            thinkingBudget = 0
+            thinkingLevel = "LOW"
         )
         return executePayloadsWithFallback(
             primaryPayload = primaryPayload,
@@ -724,7 +722,7 @@ class AiContentRepository {
             mediaItems = mediaPairs,
             schema = schema,
             maxOutputTokens = tokenBudget,
-            thinkingBudget = 0
+            thinkingLevel = "MINIMAL"
         )
         val fallbackPayload = buildMultiMediaPayload(
             systemInstruction = instruction,
@@ -732,7 +730,7 @@ class AiContentRepository {
             mediaItems = mediaPairs,
             schema = schema,
             maxOutputTokens = tokenBudget,
-            thinkingBudget = 0
+            thinkingLevel = "LOW"
         )
 
         val jsonString = executePayloadsWithFallback(
@@ -1068,7 +1066,7 @@ class AiContentRepository {
                         mimeType = "application/pdf",
                         schema = schema,
                         maxOutputTokens = tokenBudget,
-                        thinkingBudget = 0
+                        thinkingLevel = "MINIMAL"
                     ),
                     fallbackPayload = buildMultimodalPayload(
                         systemInstruction = instruction,
@@ -1077,7 +1075,7 @@ class AiContentRepository {
                         mimeType = "application/pdf",
                         schema = schema,
                         maxOutputTokens = tokenBudget,
-                        thinkingBudget = 0
+                        thinkingLevel = "LOW"
                     ),
                     primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
                     fallbackTimeoutMs = FALLBACK_TIMEOUT_MS

@@ -95,6 +95,7 @@ fun CheckDetailsSection(
         Surface(
             shape = MaterialTheme.shapes.large,
             color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+            contentColor = MaterialTheme.colorScheme.onSurface,
             border = premiumGlassBorder(accentGold = true),
             modifier = Modifier.fillMaxWidth()
         ) {
@@ -585,6 +586,7 @@ private fun StudentLeaderboardCard(
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = row.rank in 1..3),
         modifier = Modifier
             .fillMaxWidth()
@@ -738,6 +740,7 @@ private fun BreakdownItemCard(
     Surface(
         shape = MaterialTheme.shapes.small,
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = BorderStroke(
             1.dp,
             if (item.isCorrect) {

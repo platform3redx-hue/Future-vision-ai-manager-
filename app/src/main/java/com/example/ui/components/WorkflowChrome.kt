@@ -301,6 +301,7 @@ fun WorkflowStepper(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = false)
     ) {
         Column(
@@ -452,6 +453,7 @@ fun TelegramChannelCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+        contentColor = MaterialTheme.colorScheme.onSurface,
         border = premiumGlassBorder(accentGold = false)
     ) {
         Column(

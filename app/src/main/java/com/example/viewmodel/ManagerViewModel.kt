@@ -1393,6 +1393,81 @@ class ManagerViewModel(
         Log.i(TAG, "Temporary draft rejected and cleared from memory.")
     }
 
+    fun sendDirectNoticeTextToGroup() {
+        val rawText = _formState.value.topicPrompt.trim()
+        if (rawText.isBlank()) {
+            _generationError.value = "Please enter the text message you want to send to the Telegram group."
+            return
+        }
+        val rawChatId = _formState.value.targetChatIdInput
+        val chatId = TelegramConfig.normalizeAndValidateChatId(rawChatId).getOrElse { err ->
+            _generationError.value = err.localizedMessage ?: "Invalid target Telegram Chat ID."
+            return
+        }
+        if (chatId != rawChatId.trim()) {
+            _formState.update { it.copy(targetChatIdInput = chatId) }
+        }
+        _generationError.value = null
+
+        val directNoticeDraft = EphemeralDraft.Notice(
+            NoticeDraft(
+                title = rawText.lineSequence().firstOrNull()?.trim()?.take(80).orEmpty().ifBlank { "Notice" },
+                category = _formState.value.noticeCategory.label,
+                audience = _formState.value.audience.trim(),
+                body = rawText,
+                actionNote = "",
+                poster = null
+            )
+        )
+
+        activePublishJob?.cancel()
+        activePublishJob = viewModelScope.launch {
+            var activeChatId = chatId
+            val handleChatMigrated: (String) -> Unit = { newChatId ->
+                activeChatId = newChatId
+                _formState.update { it.copy(targetChatIdInput = newChatId) }
+                viewModelScope.launch {
+                    connectionStore.saveSelectedGroup(
+                        chatId = newChatId,
+                        groupName = _formState.value.savedGroupName
+                    )
+                }
+            }
+
+            _workflowStage.value = WorkflowStage.Publishing(
+                draft = directNoticeDraft,
+                currentStepIndex = 1,
+                totalSteps = 1
+            )
+
+            telegramRepository.publishRawTextMessage(
+                targetChatId = activeChatId,
+                rawText = rawText,
+                onChatMigrated = handleChatMigrated
+            ).onSuccess { (firstMsgId, chunkCount) ->
+                clearAfterSuccessfulPublish(
+                    PublishReceipt(
+                        contentType = ContentType.NOTICE,
+                        postedCount = chunkCount,
+                        firstMessageId = firstMsgId,
+                        sentAsPhoto = false
+                    )
+                )
+                _toastMessage.value = if (chunkCount > 1) {
+                    "Message sent directly to group ($chunkCount parts)!"
+                } else {
+                    "Message sent directly to group!"
+                }
+            }.onFailure { err ->
+                _workflowStage.value = WorkflowStage.PublishFailed(
+                    draft = directNoticeDraft,
+                    errorMessage = TelegramConfig.redactSensitive(err.localizedMessage)
+                        .ifBlank { "Unable to send message to Telegram group." }
+                )
+            }
+        }
+    }
+
     fun publishApprovedToTelegram() {
         val draftToPublish: EphemeralDraft = when (val stage = _workflowStage.value) {
             is WorkflowStage.AdminApproval -> {
