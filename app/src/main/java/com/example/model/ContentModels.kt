@@ -164,7 +164,9 @@ data class NotesBatchProgress(
     val completedBatches: Int,
     val totalBatches: Int,
     val currentBatchLabel: String = "",
-    val failedCount: Int = 0
+    val failedCount: Int = 0,
+    val questionsReadyCount: Int = 0,
+    val isStreaming: Boolean = false
 )
 
 enum class GalleryMediaKind(val label: String, val maxBytes: Long, val maxLabel: String) {
@@ -314,7 +316,8 @@ sealed interface EphemeralDraft {
         val itemStatuses: Map<Int, QuizItemSendStatus> = emptyMap(),
         val itemErrors: Map<Int, String> = emptyMap(),
         val failedBatches: List<NotesBatchRecord> = emptyList(),
-        val isRetryingBatch: Boolean = false
+        val isRetryingBatch: Boolean = false,
+        val liveBatchProgress: NotesBatchProgress? = null
     ) : EphemeralDraft {
         fun statusOf(index: Int): QuizItemSendStatus = when {
             index in publishedItemIndices -> QuizItemSendStatus.SENT

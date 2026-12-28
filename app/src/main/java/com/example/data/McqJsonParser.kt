@@ -61,6 +61,7 @@ object McqJsonParser {
                 topicTitle = fallbackTitle.ifBlank { "Notes Quiz" },
                 items = deduplicateMcqItems(salvaged),
                 extractedConcepts = extractStringField(trimmed, "extractedConcepts")
+                    .ifBlank { extractStringField(trimmed, "c") }
             )
         }
 
@@ -283,10 +284,12 @@ object McqJsonParser {
     private fun tryParseObject(json: String, fallbackTitle: String): QuizDraft? = try {
         val map = mapAdapter.fromJson(json) ?: return null
         val topicTitle = (map["topicTitle"] as? String)
+            ?: (map["t"] as? String)
             ?: (map["topic"] as? String)
             ?: (map["title"] as? String)
             ?: fallbackTitle
         val extractedConcepts = (map["extractedConcepts"] as? String)
+            ?: (map["c"] as? String)
             ?: (map["concepts"] as? String)
             ?: ""
         val rawQuestions = (map["questions"] as? List<*>)
@@ -327,6 +330,7 @@ object McqJsonParser {
             ?: (obj["q"] as? String)
             ?: return null
         val rawOpts = (obj["options"] as? List<*>)
+            ?: (obj["o"] as? List<*>)
             ?: (obj["choices"] as? List<*>)
             ?: return null
         val options = rawOpts.mapNotNull { opt ->
@@ -339,6 +343,7 @@ object McqJsonParser {
         if (options.size < 2) return null
 
         val rawCorrect = obj["correctOptionIndex"]
+            ?: obj["a"]
             ?: obj["correct_option_index"]
             ?: obj["correctOptionId"]
             ?: obj["correct_option_id"]
@@ -346,6 +351,7 @@ object McqJsonParser {
             ?: obj["answer"]
         val correctIndex = resolveCorrectIndex(rawCorrect, options)
         val explanation = ((obj["explanation"] as? String)
+            ?: (obj["e"] as? String)
             ?: (obj["reason"] as? String)
             ?: (obj["solution"] as? String)
             ?: "").trim()
@@ -411,7 +417,9 @@ object McqJsonParser {
                 }
                 if (endIdx > i) {
                     val snippet = repairCommonJsonIssues(raw.substring(i, endIdx + 1))
-                    if (snippet.contains("\"question\"") && snippet.contains("\"options\"")) {
+                    val hasFullKeys = snippet.contains("\"question\"") && snippet.contains("\"options\"")
+                    val hasCompactKeys = snippet.contains("\"q\"") && snippet.contains("\"o\"")
+                    if (hasFullKeys || hasCompactKeys) {
                         val parsed = runCatching {
                             parseItemAny(mapAdapter.fromJson(snippet))
                         }.getOrNull()

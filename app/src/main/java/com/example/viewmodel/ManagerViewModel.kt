@@ -77,7 +77,7 @@ import org.json.JSONObject
 import java.util.UUID
 
 private const val TAG = "ManagerViewModel"
-private const val POLL_PUBLISH_SPACING_MS = 220L
+private const val POLL_PUBLISH_SPACING_MS = 250L
 private const val MESSAGE_CHUNK_SPACING_MS = 150L
 
 data class ComposerFormState(
@@ -155,6 +155,7 @@ class ManagerViewModel(
     val scheduledJobs: StateFlow<List<ScheduledJobRecord>> = _scheduledJobs.asStateFlow()
 
     private var activePublishJob: Job? = null
+    private var activeGenerationJob: Job? = null
     private val activeScheduledJobIds = mutableSetOf<String>()
 
     private val _assistantState = MutableStateFlow(AssistantUiState())
@@ -252,6 +253,9 @@ class ManagerViewModel(
 
     private val _sourceImageError = MutableStateFlow<String?>(null)
     val sourceImageError: StateFlow<String?> = _sourceImageError.asStateFlow()
+
+    private val _sourceImageCompressionBadge = MutableStateFlow<String?>(null)
+    val sourceImageCompressionBadge: StateFlow<String?> = _sourceImageCompressionBadge.asStateFlow()
 
     private val _selectedGalleryMedia = MutableStateFlow<SelectedGalleryMedia?>(null)
     val selectedGalleryMedia: StateFlow<SelectedGalleryMedia?> = _selectedGalleryMedia.asStateFlow()
@@ -854,39 +858,29 @@ class ManagerViewModel(
 
     /**
      * Appends unlimited notes photos across multiple picks (gallery or files/folder)
-     * with streaming client-side compression to max 1600px JPEG so RAM stays safe.
+     * with ultra-fast parallel client-side compression to max 1100px JPEG (q72).
      */
     fun attachQuizSourceImages(uris: List<Uri>) {
         if (uris.isEmpty() || _isLoadingSourceImage.value) return
         _isLoadingSourceImage.value = true
         _sourceImageError.value = null
         _generationError.value = null
+        _sourceImageLoadProgress.value = "Fast-compressing ${uris.size} photo(s) in parallel…"
 
         viewModelScope.launch {
-            val loaded = mutableListOf<QuizSourceImage>()
-            var failedCount = 0
-            var firstFailureMsg: String? = null
-            uris.forEachIndexed { index, uri ->
-                _sourceImageLoadProgress.value = "Compressing photo ${index + 1} of ${uris.size}…"
-                ImageCompressionHelper.loadQuizSourceImage(getApplication(), uri)
-                    .onSuccess { source ->
-                        loaded.add(source)
-                    }
-                    .onFailure { err ->
-                        failedCount++
-                        if (firstFailureMsg == null) {
-                            firstFailureMsg = err.localizedMessage ?: "Skipped unreadable photo."
-                        }
-                    }
-            }
-            if (loaded.isNotEmpty()) {
-                _quizSourceImages.update { existing -> existing + loaded }
+            val batch = ImageCompressionHelper.loadQuizSourceImagesParallel(
+                context = getApplication(),
+                uris = uris
+            )
+            if (batch.images.isNotEmpty()) {
+                _quizSourceImages.update { existing -> existing + batch.images }
+                _sourceImageCompressionBadge.value = batch.summaryBadge
             }
             _sourceImageError.value = when {
-                failedCount > 0 && loaded.isNotEmpty() ->
-                    "Added ${loaded.size} photo(s). Skipped $failedCount unreadable file(s): ${firstFailureMsg.orEmpty()}"
-                failedCount > 0 ->
-                    firstFailureMsg ?: "Could not load selected image(s)."
+                batch.failedCount > 0 && batch.images.isNotEmpty() ->
+                    "Added ${batch.images.size} photo(s). Skipped ${batch.failedCount} unreadable file(s)."
+                batch.failedCount > 0 ->
+                    "Could not load selected image(s). Choose valid JPEG, PNG, or WebP photos."
                 else -> null
             }
             _sourceImageLoadProgress.value = null
@@ -900,15 +894,40 @@ class ManagerViewModel(
         _quizSourceImages.update { list -> list.filterNot { it.id == imageId } }
         if (_quizSourceImages.value.isEmpty()) {
             _sourceImageError.value = null
+            _sourceImageCompressionBadge.value = null
         }
     }
 
     fun clearAllQuizSourceImages() {
         _quizSourceImages.value = emptyList()
         _sourceImageError.value = null
+        _sourceImageCompressionBadge.value = null
     }
 
     fun removeQuizSourceImage() = clearAllQuizSourceImages()
+
+    fun cancelActiveGeneration() {
+        val job = activeGenerationJob
+        activeGenerationJob = null
+        job?.cancel()
+        val stage = _workflowStage.value
+        if (stage is WorkflowStage.TemporaryPreview && stage.draft is EphemeralDraft.Quiz && stage.draft.liveBatchProgress != null) {
+            val keptCount = stage.draft.draft.items.size
+            _workflowStage.value = stage.copy(
+                draft = stage.draft.copy(liveBatchProgress = null)
+            )
+            _toastMessage.value = "Stopped remaining batches. Kept $keptCount ready question(s)."
+        } else if (stage is WorkflowStage.Generating) {
+            _workflowStage.value = WorkflowStage.Compose
+            _generationError.value = "Generation cancelled. Tap Generate Draft to try again."
+        }
+    }
+
+    fun retryActiveGeneration() {
+        activeGenerationJob?.cancel()
+        activeGenerationJob = null
+        generateDraft()
+    }
 
     fun generateDraft() {
         val currentForm = _formState.value
@@ -931,12 +950,13 @@ class ManagerViewModel(
             return
         }
 
+        activeGenerationJob?.cancel()
         _generationError.value = null
         _posterError.value = null
         _sourceImageError.value = null
         _workflowStage.value = WorkflowStage.Generating(currentForm.contentType)
 
-        viewModelScope.launch {
+        activeGenerationJob = viewModelScope.launch {
             try {
                 val s = _studioSettings.value
                 val draft: EphemeralDraft = when (currentForm.contentType) {
@@ -988,19 +1008,43 @@ class ManagerViewModel(
                                 totalQuestionCount = currentForm.quizQuestionCount,
                                 extraGeminiKeys = s.extraGeminiKeys,
                                 onProgress = { progress ->
-                                    _workflowStage.value = WorkflowStage.Generating(
-                                        contentType = ContentType.MCQ_QUIZ,
-                                        batchProgress = progress
+                                    val cur = _workflowStage.value
+                                    if (cur is WorkflowStage.Generating) {
+                                        _workflowStage.value = WorkflowStage.Generating(
+                                            contentType = ContentType.MCQ_QUIZ,
+                                            batchProgress = progress
+                                        )
+                                    } else if (cur is WorkflowStage.TemporaryPreview && cur.draft is EphemeralDraft.Quiz && progress.isStreaming) {
+                                        _workflowStage.value = cur.copy(
+                                            draft = cur.draft.copy(liveBatchProgress = progress)
+                                        )
+                                    }
+                                },
+                                onPartialResult = { partialDraft, progress ->
+                                    val cur = _workflowStage.value
+                                    val mode = (cur as? WorkflowStage.TemporaryPreview)
+                                        ?.let { (it.draft as? EphemeralDraft.Quiz)?.publishMode }
+                                        ?: currentForm.quizPublishMode
+                                    _workflowStage.value = WorkflowStage.TemporaryPreview(
+                                        EphemeralDraft.Quiz(
+                                            draft = partialDraft,
+                                            publishMode = mode,
+                                            liveBatchProgress = if (progress.isStreaming) progress else null
+                                        )
                                     )
                                 }
                             )
                             if (batched.failedBatches.isNotEmpty()) {
                                 _toastMessage.value = "Generated ${batched.draft.items.size} MCQs (${batched.failedBatches.size} batch(es) need retry)."
                             }
+                            val finalMode = (_workflowStage.value as? WorkflowStage.TemporaryPreview)
+                                ?.let { (it.draft as? EphemeralDraft.Quiz)?.publishMode }
+                                ?: currentForm.quizPublishMode
                             EphemeralDraft.Quiz(
                                 draft = batched.draft,
-                                publishMode = currentForm.quizPublishMode,
-                                failedBatches = batched.failedBatches
+                                publishMode = finalMode,
+                                failedBatches = batched.failedBatches,
+                                liveBatchProgress = null
                             )
                         } else {
                             val quiz = aiRepository.generateQuiz(
@@ -1031,7 +1075,7 @@ class ManagerViewModel(
                 _workflowStage.value = WorkflowStage.TemporaryPreview(draft)
             } catch (e: TimeoutCancellationException) {
                 Log.e(TAG, "AI generation timed out after failover.")
-                _generationError.value = "AI generation timed out. Please try a shorter prompt or retry."
+                _generationError.value = "AI generation timed out (15s). Tap Generate Draft to retry."
                 _workflowStage.value = WorkflowStage.Compose
             } catch (e: CancellationException) {
                 throw e
@@ -1040,6 +1084,8 @@ class ManagerViewModel(
                 _generationError.value = GeminiConfig.redactSensitive(e.localizedMessage)
                     .ifBlank { "Failed to generate content. Check GEMINI_API_KEY and internet connection." }
                 _workflowStage.value = WorkflowStage.Compose
+            } finally {
+                activeGenerationJob = null
             }
         }
     }
@@ -1296,6 +1342,7 @@ class ManagerViewModel(
         _posterError.value = null
         _sourceImageError.value = null
         _sourceImageLoadProgress.value = null
+        _sourceImageCompressionBadge.value = null
         _galleryMediaError.value = null
         _composerPoster.value = null
         _quizSourceImages.value = emptyList()
@@ -2040,6 +2087,7 @@ class ManagerViewModel(
         _posterError.value = null
         _sourceImageError.value = null
         _sourceImageLoadProgress.value = null
+        _sourceImageCompressionBadge.value = null
         _galleryMediaError.value = null
         _generationError.value = null
         _workflowStage.value = WorkflowStage.PublishedAndCleared(receipt)

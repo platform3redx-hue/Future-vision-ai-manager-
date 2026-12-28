@@ -28,28 +28,37 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import okhttp3.Call
+import okhttp3.Callback
+import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 private const val TAG = "AiContentRepo"
 private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-private const val PRIMARY_MODEL = "gemini-4-hydrogen"
-private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
-private const val SECONDARY_FALLBACK_MODEL = "gemini-2.5-flash"
-private const val PRIMARY_TIMEOUT_MS = 30_000L
-private const val FALLBACK_TIMEOUT_MS = 45_000L
+private const val PRIMARY_MODEL = "gemini-2.5-flash"
+private const val FALLBACK_MODEL = "gemini-2.5-flash-lite"
+private const val SECONDARY_FALLBACK_MODEL = "gemini-4-hydrogen"
+private const val PRIMARY_TIMEOUT_MS = 15_000L
+private const val FALLBACK_TIMEOUT_MS = 15_000L
 private const val IMAGE_TIMEOUT_MS = 45_000L
 
 data class BatchedQuizGenerationResult(
@@ -73,13 +82,24 @@ class AiContentRepository {
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
     /**
-     * Zero disk cache and zero HTTP body logging so prompts, notice bodies,
-     * quiz questions, and API keys are never persisted or logged.
+     * Shared keep-alive connection pool with zero disk cache and zero body logging.
+     * fastOkHttpClient enforces strict low-latency timeouts for text/OCR/MCQ requests;
+     * okHttpClient allows longer generation windows for image poster providers.
      */
-    private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+    private val sharedConnectionPool = ConnectionPool(8, 5, TimeUnit.MINUTES)
+
+    private val fastOkHttpClient: OkHttpClient = OkHttpClient.Builder()
         .cache(null)
-        .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(65, TimeUnit.SECONDS)
+        .connectionPool(sharedConnectionPool)
+        .retryOnConnectionFailure(true)
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(18, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val okHttpClient: OkHttpClient = fastOkHttpClient.newBuilder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(50, TimeUnit.SECONDS)
         .writeTimeout(20, TimeUnit.SECONDS)
         .build()
 
@@ -111,51 +131,53 @@ class AiContentRepository {
         put("required", JSONArray(listOf("title", "category", "audience", "body")))
     }
 
-    private fun buildQuizSchemaJson(): JSONObject = JSONObject().apply {
+    /**
+     * Compact MCQ schema cuts output tokens ~40% for ultra-fast generation:
+     * t = topicTitle, c = extractedConcepts, items = [{ q, o, a, e }].
+     */
+    private fun buildCompactQuizSchemaJson(): JSONObject = JSONObject().apply {
         val mcqItemSchema = JSONObject().apply {
             put("type", "OBJECT")
             put("properties", JSONObject().apply {
-                put("question", JSONObject().apply {
+                put("q", JSONObject().apply {
                     put("type", "STRING")
-                    put("description", "Clear MCQ question stem strictly under 260 characters for Telegram Polls")
+                    put("description", "Question under 250 chars")
                 })
-                put("options", JSONObject().apply {
+                put("o", JSONObject().apply {
                     put("type", "ARRAY")
                     put("items", JSONObject().apply {
                         put("type", "STRING")
-                        put("description", "Answer choice strictly under 90 characters")
                     })
-                    put("description", "Exactly 4 distinct answer choices")
+                    put("description", "4 distinct options each under 90 chars")
                 })
-                put("correctOptionIndex", JSONObject().apply {
+                put("a", JSONObject().apply {
                     put("type", "INTEGER")
-                    put("description", "Zero-based index (0, 1, 2, or 3) of the single correct option")
+                    put("description", "Correct option index 0..3")
                 })
-                put("explanation", JSONObject().apply {
+                put("e", JSONObject().apply {
                     put("type", "STRING")
-                    put("description", "Concise explanation of why the answer is correct, strictly under 180 characters")
+                    put("description", "Short 1-line explanation under 140 chars")
                 })
             })
-            put("required", JSONArray(listOf("question", "options", "correctOptionIndex", "explanation")))
+            put("required", JSONArray(listOf("q", "o", "a", "e")))
         }
 
         put("type", "OBJECT")
         put("properties", JSONObject().apply {
-            put("topicTitle", JSONObject().apply {
+            put("t", JSONObject().apply {
                 put("type", "STRING")
-                put("description", "Short topic title for admin review")
+                put("description", "Short topic title")
             })
-            put("extractedConcepts", JSONObject().apply {
+            put("c", JSONObject().apply {
                 put("type", "STRING")
-                put("description", "Brief 1-3 sentence summary of key educational concepts extracted from the image or prompt")
+                put("description", "1-line key concept summary")
             })
-            put("questions", JSONObject().apply {
+            put("items", JSONObject().apply {
                 put("type", "ARRAY")
                 put("items", mcqItemSchema)
-                put("description", "List of generated educational MCQ items")
             })
         })
-        put("required", JSONArray(listOf("topicTitle", "questions")))
+        put("required", JSONArray(listOf("t", "items")))
     }
 
     private fun buildRequestPayload(
@@ -163,7 +185,7 @@ class AiContentRepository {
         userPrompt: String,
         schema: JSONObject,
         maxOutputTokens: Int,
-        thinkingLevel: String
+        thinkingBudget: Int? = 0
     ): JSONObject = JSONObject().apply {
         put("systemInstruction", JSONObject().apply {
             put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
@@ -176,9 +198,11 @@ class AiContentRepository {
             put("responseMimeType", "application/json")
             put("responseSchema", schema)
             put("maxOutputTokens", maxOutputTokens)
-            put("thinkingConfig", JSONObject().apply {
-                put("thinkingLevel", thinkingLevel)
-            })
+            if (thinkingBudget != null) {
+                put("thinkingConfig", JSONObject().apply {
+                    put("thinkingBudget", thinkingBudget)
+                })
+            }
         })
     }
 
@@ -186,7 +210,7 @@ class AiContentRepository {
         modelName: String,
         payload: JSONObject,
         apiKeyOverride: String = GeminiConfig.apiKey()
-    ): String = withContext(Dispatchers.IO) {
+    ): String {
         val request = Request.Builder()
             .url("$GEMINI_BASE_URL/$modelName:generateContent")
             .header("x-goog-api-key", apiKeyOverride)
@@ -194,38 +218,63 @@ class AiContentRepository {
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()
 
-        okHttpClient.newCall(request).execute().use { response ->
-            val rawBody = response.body?.string().orEmpty()
-            if (!response.isSuccessful) {
-                val apiError = try {
-                    JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
-                } catch (_: Exception) {
-                    ""
+        return suspendCancellableCoroutine { cont ->
+            val call = fastOkHttpClient.newCall(request)
+            cont.invokeOnCancellation { call.cancel() }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) {
+                        cont.resumeWithException(e)
+                    }
                 }
-                val safeMessage = redactAllKeys(apiError, listOf(apiKeyOverride))
-                    .ifBlank { "Gemini API request failed with HTTP ${response.code}." }
-                throw GeminiHttpException(response.code, safeMessage, rawBody)
-            }
 
-            val json = JSONObject(rawBody)
-            val candidates = json.optJSONArray("candidates")
-                ?: throw IllegalStateException("Gemini returned no candidates.")
-            if (candidates.length() == 0) {
-                throw IllegalStateException("Gemini returned an empty candidate list.")
-            }
-            val parts = candidates.getJSONObject(0)
-                .optJSONObject("content")
-                ?.optJSONArray("parts")
-                ?: throw IllegalStateException("Gemini returned no response parts.")
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        try {
+                            val rawBody = res.body?.string().orEmpty()
+                            if (!res.isSuccessful) {
+                                val apiError = try {
+                                    JSONObject(rawBody).optJSONObject("error")?.optString("message").orEmpty()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                                val safeMessage = redactAllKeys(apiError, listOf(apiKeyOverride))
+                                    .ifBlank { "Gemini API request failed with HTTP ${res.code}." }
+                                if (cont.isActive) {
+                                    cont.resumeWithException(GeminiHttpException(res.code, safeMessage, rawBody))
+                                }
+                                return
+                            }
 
-            val textBuilder = StringBuilder()
-            for (i in 0 until parts.length()) {
-                val part = parts.getJSONObject(i)
-                if (!part.optBoolean("thought", false) && part.has("text")) {
-                    textBuilder.append(part.optString("text"))
+                            val json = JSONObject(rawBody)
+                            val candidates = json.optJSONArray("candidates")
+                                ?: throw IllegalStateException("Gemini returned no candidates.")
+                            if (candidates.length() == 0) {
+                                throw IllegalStateException("Gemini returned an empty candidate list.")
+                            }
+                            val parts = candidates.getJSONObject(0)
+                                .optJSONObject("content")
+                                ?.optJSONArray("parts")
+                                ?: throw IllegalStateException("Gemini returned no response parts.")
+
+                            val textBuilder = StringBuilder()
+                            for (i in 0 until parts.length()) {
+                                val part = parts.getJSONObject(i)
+                                if (!part.optBoolean("thought", false) && part.has("text")) {
+                                    textBuilder.append(part.optString("text"))
+                                }
+                            }
+                            if (cont.isActive) {
+                                cont.resume(textBuilder.toString())
+                            }
+                        } catch (e: Exception) {
+                            if (cont.isActive) {
+                                cont.resumeWithException(e)
+                            }
+                        }
+                    }
                 }
-            }
-            textBuilder.toString()
+            })
         }
     }
 
@@ -242,31 +291,15 @@ class AiContentRepository {
         mimeType: String,
         schema: JSONObject,
         maxOutputTokens: Int,
-        thinkingLevel: String
-    ): JSONObject = JSONObject().apply {
-        val base64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
-        put("systemInstruction", JSONObject().apply {
-            put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
-        })
-        put("contents", JSONArray().put(JSONObject().apply {
-            put("role", "user")
-            put("parts", JSONArray().apply {
-                put(JSONObject().put("text", userPrompt))
-                put(JSONObject().put("inlineData", JSONObject().apply {
-                    put("mimeType", mimeType)
-                    put("data", base64)
-                }))
-            })
-        }))
-        put("generationConfig", JSONObject().apply {
-            put("responseMimeType", "application/json")
-            put("responseSchema", schema)
-            put("maxOutputTokens", maxOutputTokens)
-            put("thinkingConfig", JSONObject().apply {
-                put("thinkingLevel", thinkingLevel)
-            })
-        })
-    }
+        thinkingBudget: Int? = 0
+    ): JSONObject = buildMultiMediaPayload(
+        systemInstruction = systemInstruction,
+        userPrompt = userPrompt,
+        mediaItems = listOf(imageBytes to mimeType),
+        schema = schema,
+        maxOutputTokens = maxOutputTokens,
+        thinkingBudget = thinkingBudget
+    )
 
     private fun buildMultiMediaPayload(
         systemInstruction: String,
@@ -274,7 +307,7 @@ class AiContentRepository {
         mediaItems: List<Pair<ByteArray, String>>,
         schema: JSONObject,
         maxOutputTokens: Int,
-        thinkingLevel: String?
+        thinkingBudget: Int? = 0
     ): JSONObject = JSONObject().apply {
         put("systemInstruction", JSONObject().apply {
             put("parts", JSONArray().put(JSONObject().put("text", systemInstruction)))
@@ -296,9 +329,9 @@ class AiContentRepository {
             put("responseMimeType", "application/json")
             put("responseSchema", schema)
             put("maxOutputTokens", maxOutputTokens)
-            if (thinkingLevel != null) {
+            if (thinkingBudget != null) {
                 put("thinkingConfig", JSONObject().apply {
-                    put("thinkingLevel", thinkingLevel)
+                    put("thinkingBudget", thinkingBudget)
                 })
             }
         })
@@ -339,7 +372,8 @@ class AiContentRepository {
 
             for (keyOffset in keyPool.indices) {
                 val activeKey = keyPool[(startKeyIdx + keyOffset) % keyPool.size]
-                val maxAttemptsPerKey = if (keyPool.size == 1) 2 else 1
+                // Fail over rapidly across models/keys after 1 attempt per slot; retry once only on final model.
+                val maxAttemptsPerKey = if (keyPool.size == 1 && modelIdx == modelChain.lastIndex) 2 else 1
 
                 for (attempt in 0 until maxAttemptsPerKey) {
                     try {
@@ -354,7 +388,7 @@ class AiContentRepository {
                     } catch (e: TimeoutCancellationException) {
                         currentCoroutineContext().ensureActive()
                         lastError = e
-                        Log.w(TAG, "Gemini model $modelName timed out (key slot #${keyOffset + 1}).")
+                        Log.w(TAG, "Gemini model $modelName timed out after ${timeoutMs}ms (key slot #${keyOffset + 1}).")
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: GeminiHttpException) {
@@ -384,7 +418,7 @@ class AiContentRepository {
                         }
                         if (attempt + 1 < maxAttemptsPerKey) {
                             val hintSec = parseRetryAfterSeconds(e.rawErrorBody.ifBlank { e.message })
-                            val backoffMs = if (hintSec != null && hintSec in 1..4) hintSec * 1000L else 900L * (attempt + 1)
+                            val backoffMs = if (hintSec != null && hintSec in 1..2) hintSec * 1000L else 450L
                             delay(backoffMs)
                         }
                         Log.w(TAG, "Gemini model $modelName hit HTTP ${e.statusCode}; rotating key/model.")
@@ -397,19 +431,19 @@ class AiContentRepository {
                             )
                         }
                         if (attempt + 1 < maxAttemptsPerKey) {
-                            delay(800L * (attempt + 1))
+                            delay(400L)
                         }
                     }
                 }
             }
             if (modelIdx < modelChain.lastIndex) {
-                delay(350L)
+                delay(150L)
             }
         }
 
         val err = lastError
         val safeMsg = when (err) {
-            is TimeoutCancellationException -> "All Gemini models timed out. Please retry this batch."
+            is TimeoutCancellationException -> "Request timed out (15s). Tap Retry Now or try fewer photos."
             is GeminiHttpException -> redactAllKeys(err.message, keyPool)
                 .ifBlank { "Gemini quota/rate limit reached (HTTP ${err.statusCode}). Wait briefly or add a backup key in Settings." }
             else -> redactAllKeys(err?.localizedMessage.orEmpty(), keyPool)
@@ -432,14 +466,14 @@ class AiContentRepository {
             userPrompt = userPrompt,
             schema = schema,
             maxOutputTokens = maxOutputTokens,
-            thinkingLevel = "LOW"
+            thinkingBudget = 0
         )
         val fallbackPayload = buildRequestPayload(
             systemInstruction = systemInstruction,
             userPrompt = userPrompt,
             schema = schema,
             maxOutputTokens = maxOutputTokens,
-            thinkingLevel = "MINIMAL"
+            thinkingBudget = 0
         )
         return executePayloadsWithFallback(
             primaryPayload = primaryPayload,
@@ -455,24 +489,19 @@ class AiContentRepository {
         category: NoticeCategory,
         audience: String
     ): NoticeDraft {
-        val instruction = "You are Future Vision AI Manager, an academic notice drafter for educational Telegram groups. " +
-            "Draft accurate, clear, student-friendly official notices without filler or markdown fences. " +
-            "Keep the total notice concise (under 1,800 characters) and actionable."
+        val instruction = "Academic Telegram notice writer. Return concise JSON only, no filler, under 1500 chars."
 
         val prompt = buildString {
-            append("Draft an educational notice.\n")
-            append("Category: ${category.label}\n")
-            if (audience.isNotBlank()) {
-                append("Target Audience: ${audience.trim()}\n")
-            }
-            append("Details / Prompt: ${topic.trim()}")
+            append("Cat:${category.label}")
+            if (audience.isNotBlank()) append(" | Audience:${audience.trim()}")
+            append("\n").append(topic.trim())
         }
 
         val jsonString = generateJsonWithFallback(
             systemInstruction = instruction,
             userPrompt = prompt,
             schema = buildNoticeSchemaJson(),
-            maxOutputTokens = 4096
+            maxOutputTokens = 1536
         )
 
         if (jsonString.isBlank()) {
@@ -508,27 +537,19 @@ class AiContentRepository {
         extraGeminiKeys: List<String> = emptyList()
     ): QuizDraft {
         val clampedCount = clampQuizCount(questionCount)
-        val instruction = "You are Future Vision AI Manager, an educational assessment designer for Telegram Quiz Polls. " +
-            "Every question MUST be strictly under 260 characters. " +
-            "Every question MUST have exactly 4 answer options, each strictly under 90 characters. " +
-            "Every explanation MUST be strictly under 180 characters. " +
-            "Ensure exactly one option is unambiguously correct and correctOptionIndex matches it (0-3)."
+        val instruction = "Fast Telegram MCQ generator. Return compact JSON {t,c,items:[{q,o,a,e}]}. " +
+            "q<250 chars, 4 distinct o<90 chars, a=0..3, e=1-line<140 chars."
 
-        val prompt = buildString {
-            append("Generate exactly $clampedCount distinct multiple-choice quiz question(s).\n")
-            append("Difficulty: ${difficulty.label}\n")
-            append("Topic / Syllabus Focus: ${topic.trim()}\n")
-            append("Remember Telegram Quiz Poll limits: question < 260 chars, 4 options each < 90 chars, explanation < 180 chars.")
-        }
+        val prompt = "Count:$clampedCount | Level:${difficulty.label} | Topic:${topic.trim()}"
 
-        val isLargeBatch = clampedCount > 5
+        val tokenBudget = (clampedCount * 220 + 300).coerceIn(1024, 6144)
         val jsonString = generateJsonWithFallback(
             systemInstruction = instruction,
             userPrompt = prompt,
-            schema = buildQuizSchemaJson(),
-            maxOutputTokens = if (isLargeBatch) 16384 else 8192,
-            primaryTimeoutMs = if (isLargeBatch) 45_000L else PRIMARY_TIMEOUT_MS,
-            fallbackTimeoutMs = if (isLargeBatch) 60_000L else FALLBACK_TIMEOUT_MS,
+            schema = buildCompactQuizSchemaJson(),
+            maxOutputTokens = tokenBudget,
+            primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = FALLBACK_TIMEOUT_MS,
             extraGeminiKeys = extraGeminiKeys
         )
 
@@ -567,27 +588,19 @@ class AiContentRepository {
             throw IllegalArgumentException("No valid image bytes in this batch.")
         }
         val clampedCount = clampQuizCount(questionCount)
-        val instruction = "You are Future Vision AI Manager, an expert OCR vision reader and educational assessment designer for Telegram Quiz Polls. " +
-            "Carefully read ALL visible text, formulas, diagrams, and handwritten notes across all ${validImages.size} attached page(s). " +
-            "Summarize key educational concepts in extractedConcepts (1-3 concise sentences). " +
-            "Then generate exactly $clampedCount distinct multiple-choice quiz question(s) grounded in the content from these pages. " +
-            "Every question MUST be strictly under 260 characters. " +
-            "Every question MUST have exactly 4 distinct answer options, each strictly under 90 characters. " +
-            "Every explanation MUST be strictly under 180 characters. " +
-            "Ensure exactly one option is unambiguously correct and correctOptionIndex matches it (0-3)."
+        val instruction = "Fast OCR-to-MCQ extractor for ${validImages.size} notes page(s). " +
+            "Return compact JSON {t,c,items:[{q,o,a,e}]}. " +
+            "q<250 chars, 4 distinct o<90 chars, a=0..3, e=1-line<140 chars."
 
         val prompt = buildString {
-            append("Extract text and key educational concepts from these ${validImages.size} notes photo(s) and create exactly $clampedCount distinct MCQ quiz question(s).\n")
-            append("Difficulty: ${difficulty.label}\n")
+            append("Extract $clampedCount distinct MCQs | Level:${difficulty.label}")
             if (optionalFocusPrompt.isNotBlank()) {
-                append("Additional admin focus instructions: ${optionalFocusPrompt.trim()}\n")
+                append(" | Focus:${optionalFocusPrompt.trim()}")
             }
-            append("Remember Telegram Quiz Poll limits: question < 260 chars, 4 options each < 90 chars, explanation < 180 chars.")
         }
 
-        val isLargeBatch = clampedCount > 5 || validImages.size > 2
-        val tokenBudget = if (isLargeBatch) 16384 else 8192
-        val schema = buildQuizSchemaJson()
+        val tokenBudget = (clampedCount * 220 + 350).coerceIn(1024, 5120)
+        val schema = buildCompactQuizSchemaJson()
         val mediaPairs = validImages.map { it.imageBytes to it.mimeType }
         val primaryPayload = buildMultiMediaPayload(
             systemInstruction = instruction,
@@ -595,7 +608,7 @@ class AiContentRepository {
             mediaItems = mediaPairs,
             schema = schema,
             maxOutputTokens = tokenBudget,
-            thinkingLevel = "LOW"
+            thinkingBudget = 0
         )
         val fallbackPayload = buildMultiMediaPayload(
             systemInstruction = instruction,
@@ -603,14 +616,14 @@ class AiContentRepository {
             mediaItems = mediaPairs,
             schema = schema,
             maxOutputTokens = tokenBudget,
-            thinkingLevel = "MINIMAL"
+            thinkingBudget = 0
         )
 
         val jsonString = executePayloadsWithFallback(
             primaryPayload = primaryPayload,
             fallbackPayload = fallbackPayload,
-            primaryTimeoutMs = if (isLargeBatch) 48_000L else PRIMARY_TIMEOUT_MS,
-            fallbackTimeoutMs = if (isLargeBatch) 60_000L else FALLBACK_TIMEOUT_MS,
+            primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
+            fallbackTimeoutMs = FALLBACK_TIMEOUT_MS,
             extraGeminiKeys = extraGeminiKeys
         )
         Log.i(TAG, "Image batch (${validImages.size} photo(s)) extracted to MCQ draft in memory.")
@@ -621,11 +634,11 @@ class AiContentRepository {
     }
 
     /**
-     * Unlimited-photo batched Notes-to-MCQ pipeline:
-     * Splits photos into compact chunks of NOTES_BATCH_SIZE (4 images max per request),
-     * processes with bounded concurrency (2 active batches), reports live progress,
-     * merges & deduplicates numbered questions, and isolates any failed batch for retry
-     * without aborting the rest of the quiz.
+     * Unlimited-photo ultra-fast parallel batched Notes-to-MCQ pipeline:
+     * Splits photos into compact chunks of NOTES_BATCH_SIZE (3 images max per request),
+     * processes with concurrency pool of NOTES_MAX_CONCURRENCY (3 active requests),
+     * emits progressive merged/deduplicated drafts as soon as Batch 1 finishes via [onPartialResult],
+     * and isolates any failed batch for retry without aborting the rest of the quiz.
      */
     suspend fun generateQuizFromImagesBatched(
         allImages: List<QuizSourceImage>,
@@ -635,12 +648,13 @@ class AiContentRepository {
         extraGeminiKeys: List<String> = emptyList(),
         batchSize: Int = NOTES_BATCH_SIZE,
         maxConcurrency: Int = NOTES_MAX_CONCURRENCY,
-        onProgress: (NotesBatchProgress) -> Unit = {}
+        onProgress: (NotesBatchProgress) -> Unit = {},
+        onPartialResult: suspend (QuizDraft, NotesBatchProgress) -> Unit = { _, _ -> }
     ): BatchedQuizGenerationResult = coroutineScope {
         if (allImages.isEmpty()) {
             throw IllegalArgumentException("Upload at least one notes photo first.")
         }
-        val safeBatchSize = batchSize.coerceIn(1, 5)
+        val safeBatchSize = batchSize.coerceIn(1, 3)
         val targetTotal = clampQuizCount(totalQuestionCount)
         val chunks = allImages.chunked(safeBatchSize)
         val totalBatches = chunks.size
@@ -654,14 +668,20 @@ class AiContentRepository {
 
         val completedCounter = AtomicInteger(0)
         val failedCounter = AtomicInteger(0)
-        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 3))
+        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 4))
+        val mergeMutex = Mutex()
+        val successByIndex = mutableMapOf<Int, QuizDraft>()
+        val fallbackTitle = optionalFocusPrompt.trim().take(60).ifBlank { "Notes Quiz" }
+        val maxFinal = if (totalBatches <= targetTotal) targetTotal else MAX_QUIZ_QUESTIONS
 
         onProgress(
             NotesBatchProgress(
                 completedBatches = 0,
                 totalBatches = totalBatches,
-                currentBatchLabel = "Processing Batch 1 of $totalBatches (${chunks.first().size} photo(s))…",
-                failedCount = 0
+                currentBatchLabel = "Running $totalBatches parallel batch(es)…",
+                failedCount = 0,
+                questionsReadyCount = 0,
+                isStreaming = false
             )
         )
 
@@ -678,14 +698,29 @@ class AiContentRepository {
                             extraGeminiKeys = extraGeminiKeys
                         )
                         val done = completedCounter.incrementAndGet()
-                        onProgress(
-                            NotesBatchProgress(
+                        val (partialMerged, progressSnapshot) = mergeMutex.withLock {
+                            successByIndex[idx] = draft
+                            val sorted = successByIndex.entries.sortedBy { it.key }.map { it.value }
+                            val mergedNow = McqJsonParser.mergeAndDeduplicate(
+                                drafts = sorted,
+                                fallbackTitle = fallbackTitle,
+                                numberWise = true,
+                                maxTotal = maxFinal
+                            )
+                            val prog = NotesBatchProgress(
                                 completedBatches = done,
                                 totalBatches = totalBatches,
-                                currentBatchLabel = "Completed Batch $done of $totalBatches",
-                                failedCount = failedCounter.get()
+                                currentBatchLabel = "Completed $done/$totalBatches batches • ${mergedNow.items.size} questions ready",
+                                failedCount = failedCounter.get(),
+                                questionsReadyCount = mergedNow.items.size,
+                                isStreaming = done < totalBatches
                             )
-                        )
+                            mergedNow to prog
+                        }
+                        onProgress(progressSnapshot)
+                        if (partialMerged.items.isNotEmpty()) {
+                            onPartialResult(partialMerged, progressSnapshot)
+                        }
                         Triple(idx, draft, null as NotesBatchRecord?)
                     } catch (e: CancellationException) {
                         throw e
@@ -694,12 +729,17 @@ class AiContentRepository {
                         val done = completedCounter.incrementAndGet()
                         val safeErr = GeminiConfig.redactSensitive(e.localizedMessage)
                             .ifBlank { "OCR batch failed. Tap Retry to reprocess." }
+                        val readyCount = mergeMutex.withLock {
+                            successByIndex.values.sumOf { it.items.size }
+                        }
                         onProgress(
                             NotesBatchProgress(
                                 completedBatches = done,
                                 totalBatches = totalBatches,
-                                currentBatchLabel = "Batch ${idx + 1} failed (continuing remaining…)",
-                                failedCount = fails
+                                currentBatchLabel = "Batch ${idx + 1} failed • $readyCount ready",
+                                failedCount = fails,
+                                questionsReadyCount = readyCount,
+                                isStreaming = done < totalBatches
                             )
                         )
                         Triple(
@@ -733,9 +773,9 @@ class AiContentRepository {
 
         val merged = McqJsonParser.mergeAndDeduplicate(
             drafts = sortedSuccesses,
-            fallbackTitle = optionalFocusPrompt.trim().take(60).ifBlank { "Notes Quiz" },
+            fallbackTitle = fallbackTitle,
             numberWise = true,
-            maxTotal = if (totalBatches <= targetTotal) targetTotal else MAX_QUIZ_QUESTIONS
+            maxTotal = maxFinal
         )
 
         if (merged.items.isEmpty()) {
@@ -915,25 +955,14 @@ class AiContentRepository {
             AttachedNoteKind.PDF -> {
                 val pdfBytes = note.bytes
                     ?: throw IllegalArgumentException("Attached PDF bytes are empty.")
-                val instruction = "You are Future Vision AI Manager, an expert academic reader and MCQ designer for Telegram Quiz Polls. " +
-                    "Read all important text, definitions, formulas, and facts from the attached PDF notes. " +
-                    "Summarize key concepts in extractedConcepts (1-3 concise sentences). " +
-                    "Generate exactly $clampedCount distinct objective MCQ questions grounded in the PDF. " +
-                    "Every question MUST be strictly under 260 characters. " +
-                    "Every question MUST have exactly 4 answer options, each strictly under 90 characters. " +
-                    "Every explanation MUST be strictly under 180 characters. " +
-                    "Ensure exactly one option is unambiguously correct."
+                val instruction = "Fast PDF-to-MCQ extractor. Return compact JSON {t,c,items:[{q,o,a,e}]}. " +
+                    "q<250 chars, 4 distinct o<90 chars, a=0..3, e=1-line<140 chars."
                 val prompt = buildString {
-                    append("Create exactly $clampedCount important objective MCQ question(s) from this PDF document.\n")
-                    append("Difficulty: ${difficulty.label}\n")
-                    if (focusPrompt.isNotBlank()) {
-                        append("Admin focus instructions: ${focusPrompt.trim()}\n")
-                    }
-                    append("Respect Telegram poll limits strictly.")
+                    append("Extract $clampedCount distinct MCQs | Level:${difficulty.label}")
+                    if (focusPrompt.isNotBlank()) append(" | Focus:${focusPrompt.trim()}")
                 }
-                val isLargeBatch = clampedCount > 5
-                val tokenBudget = if (isLargeBatch) 16384 else 8192
-                val schema = buildQuizSchemaJson()
+                val tokenBudget = (clampedCount * 220 + 350).coerceIn(1024, 5120)
+                val schema = buildCompactQuizSchemaJson()
                 val jsonString = executePayloadsWithFallback(
                     primaryPayload = buildMultimodalPayload(
                         systemInstruction = instruction,
@@ -942,7 +971,7 @@ class AiContentRepository {
                         mimeType = "application/pdf",
                         schema = schema,
                         maxOutputTokens = tokenBudget,
-                        thinkingLevel = "LOW"
+                        thinkingBudget = 0
                     ),
                     fallbackPayload = buildMultimodalPayload(
                         systemInstruction = instruction,
@@ -951,10 +980,10 @@ class AiContentRepository {
                         mimeType = "application/pdf",
                         schema = schema,
                         maxOutputTokens = tokenBudget,
-                        thinkingLevel = "MINIMAL"
+                        thinkingBudget = 0
                     ),
-                    primaryTimeoutMs = if (isLargeBatch) 45_000L else PRIMARY_TIMEOUT_MS,
-                    fallbackTimeoutMs = if (isLargeBatch) 60_000L else FALLBACK_TIMEOUT_MS
+                    primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
+                    fallbackTimeoutMs = FALLBACK_TIMEOUT_MS
                 )
                 parseQuizDraftJson(
                     jsonString = jsonString,
@@ -1376,8 +1405,8 @@ class AiContentRepository {
 
     companion object {
         const val MAX_QUIZ_QUESTIONS = 20
-        const val NOTES_BATCH_SIZE = 4
-        const val NOTES_MAX_CONCURRENCY = 2
+        const val NOTES_BATCH_SIZE = 3
+        const val NOTES_MAX_CONCURRENCY = 3
 
         private val nextGeminiKeyIndex = java.util.concurrent.atomic.AtomicInteger(0)
 

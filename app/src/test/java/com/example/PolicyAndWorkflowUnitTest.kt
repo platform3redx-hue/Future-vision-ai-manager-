@@ -752,4 +752,68 @@ class PolicyAndWorkflowUnitTest {
         assertTrue(chunks.first().contains("Paragraph 1:"))
         assertTrue(chunks.last().contains("Paragraph 120:"))
     }
+
+    @Test
+    fun mcqJsonParser_parsesCompactSchemaAndSalvagesTruncatedCompactItems() {
+        val compact = """
+            {
+              "t": "Thermodynamics",
+              "c": "First law, enthalpy, entropy",
+              "items": [
+                {
+                  "q": "SI unit of entropy?",
+                  "o": ["J/K", "J/kg", "N/m", "W/K"],
+                  "a": 0,
+                  "e": "Entropy = Q/T."
+                },
+                {
+                  "q": "Isothermal process keeps what constant?",
+                  "o": ["Pressure", "Temperature", "Volume", "Heat"],
+                  "a": 1,
+                  "e": "Iso = same, thermal = temperature."
+                }
+              ]
+            }
+        """.trimIndent()
+        val parsed = com.example.data.McqJsonParser.parseQuizDraft(compact, "Fallback")
+        assertEquals("Thermodynamics", parsed.topicTitle)
+        assertEquals("First law, enthalpy, entropy", parsed.extractedConcepts)
+        assertEquals(2, parsed.items.size)
+        assertEquals("J/K", parsed.items[0].options[parsed.items[0].correctOptionIndex])
+        assertEquals("Temperature", parsed.items[1].options[parsed.items[1].correctOptionIndex])
+
+        val truncatedCompact = """
+            {"t":"Electrostatics","c":"Coulomb law","items":[
+              {"q":"SI unit of charge?","o":["Coulomb","Volt","Ohm","Ampere"],"a":0,"e":"Charge in C."},
+              {"q":"Cut off item","o":["A","B
+        """.trimIndent()
+        val salvaged = com.example.data.McqJsonParser.parseQuizDraft(truncatedCompact, "Fallback")
+        assertEquals(1, salvaged.items.size)
+        assertEquals("Coulomb law", salvaged.extractedConcepts)
+        assertEquals("Coulomb", salvaged.items[0].options[salvaged.items[0].correctOptionIndex])
+    }
+
+    @Test
+    fun fastPerformanceConstantsAndCompressionBadge_matchLowLatencyTargets() {
+        assertEquals(1100, com.example.data.ImageCompressionHelper.MAX_EDGE_PX)
+        assertEquals(72, com.example.data.ImageCompressionHelper.JPEG_QUALITY)
+        assertEquals(3, com.example.data.AiContentRepository.NOTES_BATCH_SIZE)
+        assertEquals(3, com.example.data.AiContentRepository.NOTES_MAX_CONCURRENCY)
+
+        val badge = com.example.data.ImageCompressionHelper.formatCompressionBadge(
+            count = 6,
+            originalBytes = 24L * 1024L * 1024L,
+            compressedBytes = 720L * 1024L,
+            elapsedMs = 200L
+        )
+        assertEquals("Compressed 6 photos (24.0 MB → 720 KB) in 0.2s", badge)
+
+        val singleBadge = com.example.data.ImageCompressionHelper.formatCompressionBadge(
+            count = 1,
+            originalBytes = 5L * 1024L * 1024L,
+            compressedBytes = 120L * 1024L,
+            elapsedMs = 5L
+        )
+        assertTrue(singleBadge.startsWith("Compressed 1 photo (5.0 MB → 120 KB) in "))
+    }
 }

@@ -126,6 +126,7 @@ fun ComposeStageCard(
     quizSourceImages: List<QuizSourceImage>,
     isLoadingSourceImage: Boolean,
     sourceImageLoadProgress: String?,
+    sourceImageCompressionBadge: String? = null,
     sourceImageError: String?,
     selectedGalleryMedia: SelectedGalleryMedia?,
     isLoadingGalleryMedia: Boolean,
@@ -429,7 +430,7 @@ fun ComposeStageCard(
                     }
                     if (form.quizQuestionCount > 10) {
                         Text(
-                            text = "Large batch (${form.quizQuestionCount} polls) sends safely with 1.5s spacing between Telegram polls.",
+                            text = "Large batch (${form.quizQuestionCount} polls) sends rapidly with 250ms spacing & smart rate-limit retry.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -440,6 +441,7 @@ fun ComposeStageCard(
                     sourceImages = quizSourceImages,
                     isLoading = isLoadingSourceImage,
                     loadProgressLabel = sourceImageLoadProgress,
+                    compressionBadge = sourceImageCompressionBadge,
                     errorMessage = sourceImageError,
                     onPickGalleryClick = onPickQuizImagesGalleryClick,
                     onPickFolderClick = onPickQuizImagesFolderClick,
@@ -504,6 +506,8 @@ fun ComposeStageCard(
 fun GeneratingStageCard(
     contentType: ContentType,
     batchProgress: NotesBatchProgress? = null,
+    onCancelClick: () -> Unit = {},
+    onRetryClick: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -515,7 +519,7 @@ fun GeneratingStageCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(28.dp),
+                .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -527,7 +531,7 @@ fun GeneratingStageCard(
                 text = if (batchProgress != null && batchProgress.totalBatches > 1) {
                     "Processing Batch ${batchProgress.completedBatches.coerceAtMost(batchProgress.totalBatches)} of ${batchProgress.totalBatches}…"
                 } else {
-                    "Drafting ${contentType.label} in RAM…"
+                    "Drafting ${contentType.label} (Fast Mode)…"
                 },
                 style = MaterialTheme.typography.titleLarge
             )
@@ -548,17 +552,56 @@ fun GeneratingStageCard(
                 }
                 if (batchProgress.failedCount > 0) {
                     Text(
-                        text = "${batchProgress.failedCount} batch(es) had an OCR error — you'll be able to retry them without losing extracted questions.",
+                        text = "${batchProgress.failedCount} batch(es) hit an OCR error — continuing remaining batches.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.error
                     )
                 }
             }
             Text(
-                text = "Nothing is written to any database or cache. You will review and approve before publishing.",
-                style = MaterialTheme.typography.bodyMedium,
+                text = "15s per-request timeout active • Questions appear live as soon as Batch 1 finishes.",
+                style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onCancelClick,
+                    colors = ButtonDefaults.outlinedButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error
+                    ),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("cancel_generation_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Cancel generation",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Cancel", maxLines = 1)
+                }
+                Button(
+                    onClick = onRetryClick,
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .testTag("retry_generation_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Retry generation now",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Retry Now", maxLines = 1)
+                }
+            }
         }
     }
 }
@@ -594,6 +637,7 @@ fun TemporaryPreviewCard(
     onScheduleQuiz: ((Long, Boolean) -> Unit)? = null,
     onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
     onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
+    onCancelGeneration: () -> Unit = {},
     onRejectAndClear: () -> Unit,
     onProceedToApproval: () -> Unit,
     modifier: Modifier = Modifier
@@ -667,6 +711,7 @@ fun TemporaryPreviewCard(
                     onScheduleQuiz = onScheduleQuiz,
                     onRetryItem = onRetryQuizItem,
                     onRetryFailedBatch = onRetryFailedBatch,
+                    onCancelStreaming = onCancelGeneration,
                     onUpdateMcq = onUpdateMcq,
                     onRemoveMcq = onRemoveMcq
                 )
@@ -688,7 +733,9 @@ fun TemporaryPreviewCard(
                 draft.draft.title.isNotBlank() && draft.draft.body.isNotBlank() && msgLen <= 4096
             }
             is EphemeralDraft.Quiz -> {
-                draft.draft.items.isNotEmpty() && draft.draft.items.all { it.isTelegramValid }
+                draft.liveBatchProgress == null &&
+                    draft.draft.items.isNotEmpty() &&
+                    draft.draft.items.all { it.isTelegramValid }
             }
             is EphemeralDraft.GalleryMedia -> {
                 draft.draft.caption.length <= NoticeDraft.TELEGRAM_PHOTO_CAPTION_LIMIT
@@ -1275,6 +1322,7 @@ fun ImageToMcqUploadPanel(
     sourceImages: List<QuizSourceImage>,
     isLoading: Boolean,
     loadProgressLabel: String? = null,
+    compressionBadge: String? = null,
     errorMessage: String?,
     onPickGalleryClick: () -> Unit,
     onPickFolderClick: () -> Unit,
@@ -1316,7 +1364,7 @@ fun ImageToMcqUploadPanel(
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
-                        text = "Add unlimited JPEG/PNG/WebP pages across picks. Auto-resized <= 1600px & batched safely (4/batch).",
+                        text = "Unlimited JPEG/PNG/WebP pages • Fast-compressed <= 1100px JPEG q72 & parallel batched (3/batch).",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1352,8 +1400,8 @@ fun ImageToMcqUploadPanel(
                                         if (totalOriginalBytes > totalCompressedBytes + 1024L) {
                                             append(" (from ${SelectedGalleryMedia.formatFileSize(totalOriginalBytes)})")
                                         }
-                                        val batches = (sourceImages.size + 3) / 4
-                                        append(" • $batches batch(es)")
+                                        val batches = (sourceImages.size + 2) / 3
+                                        append(" • $batches parallel batch(es)")
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.tertiary
@@ -1488,11 +1536,40 @@ fun ImageToMcqUploadPanel(
                 }
             }
 
+            if (!compressionBadge.isNullOrBlank() && sourceImages.isNotEmpty() && !isLoading) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.55f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
+                    modifier = Modifier.testTag("compression_summary_badge")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.tertiary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = compressionBadge,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer
+                        )
+                    }
+                }
+            }
+
             if (isLoading) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                     Text(
-                        text = loadProgressLabel ?: "Compressing photos safely in RAM…",
+                        text = loadProgressLabel ?: "Fast-compressing photos in parallel…",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -1577,6 +1654,7 @@ private fun QuizPreviewEditor(
     onScheduleQuiz: ((Long, Boolean) -> Unit)? = null,
     onRetryItem: (Int) -> Unit,
     onRetryFailedBatch: (Int) -> Unit,
+    onCancelStreaming: () -> Unit = {},
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
     onRemoveMcq: (Int) -> Unit
 ) {
@@ -1584,8 +1662,61 @@ private fun QuizPreviewEditor(
     val extractedConcepts = quizState.draft.extractedConcepts
     val items = quizState.draft.items
     val publishedIndices = quizState.publishedItemIndices
+    val liveProgress = quizState.liveBatchProgress
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        if (liveProgress != null) {
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+                border = premiumGlassBorder(accentGold = true),
+                modifier = Modifier.testTag("live_batch_stream_banner")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Streaming remaining batches…",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Completed ${liveProgress.completedBatches}/${liveProgress.totalBatches} batches • ${items.size} questions ready",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        TextButton(
+                            onClick = onCancelStreaming,
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = MaterialTheme.colorScheme.error
+                            ),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("stop_streaming_batches_button")
+                        ) {
+                            Text("Stop", maxLines = 1)
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = {
+                            (liveProgress.completedBatches.toFloat() / liveProgress.totalBatches.coerceAtLeast(1))
+                                .coerceIn(0.08f, 1f)
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
         // Telegram Publish Mode selector (Polls vs Formatted Text vs Polls + Answer Key)
         Surface(
             shape = MaterialTheme.shapes.small,

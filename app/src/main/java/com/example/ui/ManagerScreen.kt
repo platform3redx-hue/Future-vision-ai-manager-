@@ -115,6 +115,7 @@ fun ManagerScreen(
     val quizSourceImages by viewModel.quizSourceImages.collectAsStateWithLifecycle()
     val isLoadingSourceImage by viewModel.isLoadingSourceImage.collectAsStateWithLifecycle()
     val sourceImageLoadProgress by viewModel.sourceImageLoadProgress.collectAsStateWithLifecycle()
+    val sourceImageCompressionBadge by viewModel.sourceImageCompressionBadge.collectAsStateWithLifecycle()
     val sourceImageError by viewModel.sourceImageError.collectAsStateWithLifecycle()
     val selectedGalleryMedia by viewModel.selectedGalleryMedia.collectAsStateWithLifecycle()
     val isLoadingGalleryMedia by viewModel.isLoadingGalleryMedia.collectAsStateWithLifecycle()
@@ -361,6 +362,7 @@ fun ManagerScreen(
                                 quizSourceImages = quizSourceImages,
                                 isLoadingSourceImage = isLoadingSourceImage,
                                 sourceImageLoadProgress = sourceImageLoadProgress,
+                                sourceImageCompressionBadge = sourceImageCompressionBadge,
                                 sourceImageError = sourceImageError,
                                 selectedGalleryMedia = selectedGalleryMedia,
                                 isLoadingGalleryMedia = isLoadingGalleryMedia,
@@ -449,6 +451,7 @@ fun ManagerScreen(
                                         quizSourceImages = quizSourceImages,
                                         isLoadingSourceImage = isLoadingSourceImage,
                                         sourceImageLoadProgress = sourceImageLoadProgress,
+                                        sourceImageCompressionBadge = sourceImageCompressionBadge,
                                         sourceImageError = sourceImageError,
                                         selectedGalleryMedia = selectedGalleryMedia,
                                         isLoadingGalleryMedia = isLoadingGalleryMedia,
@@ -650,6 +653,7 @@ private fun WorkflowStageContent(
     quizSourceImages: List<com.example.model.QuizSourceImage>,
     isLoadingSourceImage: Boolean,
     sourceImageLoadProgress: String?,
+    sourceImageCompressionBadge: String? = null,
     sourceImageError: String?,
     selectedGalleryMedia: SelectedGalleryMedia?,
     isLoadingGalleryMedia: Boolean,
@@ -684,6 +688,7 @@ private fun WorkflowStageContent(
                     quizSourceImages = quizSourceImages,
                     isLoadingSourceImage = isLoadingSourceImage,
                     sourceImageLoadProgress = sourceImageLoadProgress,
+                    sourceImageCompressionBadge = sourceImageCompressionBadge,
                     sourceImageError = sourceImageError,
                     selectedGalleryMedia = selectedGalleryMedia,
                     isLoadingGalleryMedia = isLoadingGalleryMedia,
@@ -726,7 +731,9 @@ private fun WorkflowStageContent(
             is WorkflowStage.Generating -> {
                 GeneratingStageCard(
                     contentType = currentStage.contentType,
-                    batchProgress = currentStage.batchProgress
+                    batchProgress = currentStage.batchProgress,
+                    onCancelClick = viewModel::cancelActiveGeneration,
+                    onRetryClick = viewModel::retryActiveGeneration
                 )
             }
 
@@ -761,6 +768,7 @@ private fun WorkflowStageContent(
                     onScheduleQuiz = viewModel::scheduleQuizJob,
                     onSchedulePoster = viewModel::schedulePosterJob,
                     onScheduleGallery = viewModel::scheduleGalleryJob,
+                    onCancelGeneration = viewModel::cancelActiveGeneration,
                     onRejectAndClear = onRequestDiscard,
                     onProceedToApproval = viewModel::proceedToAdminApproval
                 )

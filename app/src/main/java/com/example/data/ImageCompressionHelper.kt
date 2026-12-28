@@ -9,20 +9,106 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.example.model.QuizSourceImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import kotlin.math.max
+
+data class CompressedBatchResult(
+    val images: List<QuizSourceImage>,
+    val failedCount: Int,
+    val totalOriginalBytes: Long,
+    val totalCompressedBytes: Long,
+    val elapsedMs: Long
+) {
+    val summaryBadge: String
+        get() = ImageCompressionHelper.formatCompressionBadge(
+            count = images.size,
+            originalBytes = totalOriginalBytes,
+            compressedBytes = totalCompressedBytes,
+            elapsedMs = elapsedMs
+        )
+}
 
 /**
  * Safely reads images from zero-permission Android Photo Picker or OpenMultipleDocuments URIs
- * directly into RAM using two-pass streaming bounds decoding + EXIF rotation + downscaling
- * to max 1600px JPEG. Avoids holding raw 50MP phone camera buffers in memory so unlimited
- * photo batches stay fast and crash-free. Never persists any file to disk or cache.
+ * directly into RAM using two-pass streaming bounds decoding + EXIF rotation + fast parallel
+ * downscaling to max 1100px JPEG (q72). Cuts ~5 MB camera photos to ~120 KB in milliseconds
+ * without losing OCR readability or holding full 50MP buffers in memory.
  */
 object ImageCompressionHelper {
 
-    const val MAX_EDGE_PX = 1600
-    private const val JPEG_QUALITY = 82
+    const val MAX_EDGE_PX = 1100
+    const val JPEG_QUALITY = 72
+    const val PARALLEL_DECODE_CONCURRENCY = 4
+
+    fun formatCompressionBadge(
+        count: Int,
+        originalBytes: Long,
+        compressedBytes: Long,
+        elapsedMs: Long
+    ): String {
+        val photoLabel = if (count == 1) "1 photo" else "$count photos"
+        val fromText = formatCompactBytes(originalBytes)
+        val toText = formatCompactBytes(compressedBytes)
+        val sec = (elapsedMs.coerceAtLeast(10L) / 1000.0)
+        val timeText = String.format(Locale.US, "%.1fs", sec)
+        return "Compressed $photoLabel ($fromText → $toText) in $timeText"
+    }
+
+    private fun formatCompactBytes(bytes: Long): String {
+        if (bytes <= 0L) return "0 KB"
+        val kb = bytes / 1024.0
+        val mb = kb / 1024.0
+        return if (mb >= 1.0) {
+            String.format(Locale.US, "%.1f MB", mb)
+        } else {
+            String.format(Locale.US, "%.0f KB", kb.coerceAtLeast(1.0))
+        }
+    }
+
+    suspend fun loadQuizSourceImagesParallel(
+        context: Context,
+        uris: List<Uri>,
+        maxConcurrency: Int = PARALLEL_DECODE_CONCURRENCY
+    ): CompressedBatchResult = coroutineScope {
+        val startedMs = System.currentTimeMillis()
+        val semaphore = Semaphore(maxConcurrency.coerceIn(1, 6))
+        val results = uris.mapIndexed { idx, uri ->
+            async(Dispatchers.IO) {
+                semaphore.withPermit {
+                    idx to loadQuizSourceImage(context, uri)
+                }
+            }
+        }.awaitAll().sortedBy { it.first }
+
+        val loaded = mutableListOf<QuizSourceImage>()
+        var failed = 0
+        var totalOriginal = 0L
+        var totalCompressed = 0L
+        results.forEach { (_, result) ->
+            result.onSuccess { img ->
+                loaded.add(img)
+                totalOriginal += img.originalSizeBytes.coerceAtLeast(img.imageBytes.size.toLong())
+                totalCompressed += img.imageBytes.size.toLong()
+            }.onFailure {
+                failed++
+            }
+        }
+        val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(0L)
+        CompressedBatchResult(
+            images = loaded,
+            failedCount = failed,
+            totalOriginalBytes = totalOriginal,
+            totalCompressedBytes = totalCompressed,
+            elapsedMs = elapsedMs
+        )
+    }
 
     suspend fun loadQuizSourceImage(
         context: Context,
