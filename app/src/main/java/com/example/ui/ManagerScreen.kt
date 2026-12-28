@@ -123,6 +123,9 @@ fun ManagerScreen(
     val toastMessage by viewModel.toastMessage.collectAsStateWithLifecycle()
     val studioSettings by viewModel.studioSettings.collectAsStateWithLifecycle()
     val geminiSpeedCheckState by viewModel.geminiSpeedCheckState.collectAsStateWithLifecycle()
+    val keyStatuses by viewModel.keyStatuses.collectAsStateWithLifecycle()
+    val testingKeyFingerprints by viewModel.testingKeyFingerprints.collectAsStateWithLifecycle()
+    val lastAiProviderBadge by viewModel.lastAiProviderBadge.collectAsStateWithLifecycle()
     val scheduledJobs by viewModel.scheduledJobs.collectAsStateWithLifecycle()
     val assistantState by viewModel.assistantState.collectAsStateWithLifecycle()
 
@@ -459,6 +462,8 @@ fun ManagerScreen(
                                         galleryMediaError = galleryMediaError,
                                         dailyPosterCount = dailyPosterCount,
                                         lastPosterProviderLabel = studioSettings.lastPosterProviderLabel,
+                                        lastAiProviderBadge = lastAiProviderBadge,
+                                        quotaSaverMode = studioSettings.quotaSaverMode,
                                         hasCustomBotApiUrl = hasCustomBotApiUrl,
                                         hasWebhookConfigured = hasWebhookConfigured,
                                         onOpenSettingsSheet = { showSettingsSheet = true },
@@ -524,9 +529,14 @@ fun ManagerScreen(
         StudioSettingsModalSheet(
             settings = studioSettings,
             hasPrimaryGeminiKey = viewModel.isGeminiKeyConfigured,
+            primaryGeminiKeyOrNull = viewModel.getPrimaryGeminiKeyOrNull(),
+            keyStatuses = keyStatuses,
+            testingKeyFingerprints = testingKeyFingerprints,
             speedCheckState = geminiSpeedCheckState,
             onTestKeySpeed = viewModel::testGeminiKeySpeed,
+            onTestSingleKey = viewModel::testSingleGeminiKey,
             onAddExtraGeminiKey = viewModel::addExtraGeminiKey,
+            onAddExtraGeminiKeysBulk = viewModel::addExtraGeminiKeysBulk,
             onRemoveExtraGeminiKey = viewModel::removeExtraGeminiKey,
             onSaveProviderSettings = viewModel::saveProviderSettings,
             onDismiss = { showSettingsSheet = false }
@@ -664,6 +674,8 @@ private fun WorkflowStageContent(
     galleryMediaError: String?,
     dailyPosterCount: Int,
     lastPosterProviderLabel: String,
+    lastAiProviderBadge: String = "",
+    quotaSaverMode: Boolean = true,
     hasCustomBotApiUrl: Boolean,
     hasWebhookConfigured: Boolean,
     onOpenSettingsSheet: () -> Unit,
@@ -723,6 +735,10 @@ private fun WorkflowStageContent(
                     onProceedGalleryToPreviewClick = viewModel::proceedGalleryToPreview,
                     dailyPosterCount = dailyPosterCount,
                     lastPosterProviderLabel = lastPosterProviderLabel,
+                    lastAiProviderBadge = lastAiProviderBadge,
+                    quotaSaverMode = quotaSaverMode,
+                    onToggleQuotaSaver = viewModel::setQuotaSaverMode,
+                    onOpenManualMcqEditor = viewModel::startManualMcqEditor,
                     hasCustomBotApiUrl = hasCustomBotApiUrl,
                     hasWebhookConfigured = hasWebhookConfigured,
                     onScheduleNotice = viewModel::scheduleNoticeJob,
@@ -774,6 +790,7 @@ private fun WorkflowStageContent(
                     onSchedulePoster = viewModel::schedulePosterJob,
                     onScheduleGallery = viewModel::scheduleGalleryJob,
                     onCancelGeneration = viewModel::cancelActiveGeneration,
+                    lastAiProviderBadge = lastAiProviderBadge,
                     onRejectAndClear = onRequestDiscard,
                     onProceedToApproval = viewModel::proceedToAdminApproval
                 )

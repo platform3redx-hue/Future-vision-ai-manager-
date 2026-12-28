@@ -11,6 +11,7 @@ import com.example.data.ConnectionSettingsStore
 import com.example.data.DiscoveredTelegramGroup
 import com.example.data.GalleryMediaHelper
 import com.example.data.GeminiConfig
+import com.example.data.GeminiKeyStatusInfo
 import com.example.data.ImageCompressionHelper
 import com.example.data.PollResultsStore
 import com.example.data.PosterGenerationException
@@ -117,7 +118,12 @@ sealed interface GroupDiscoveryState {
 sealed interface GeminiSpeedCheckState {
     data object Idle : GeminiSpeedCheckState
     data object Checking : GeminiSpeedCheckState
-    data class Verified(val modelUsed: String, val latencyMs: Long, val activeKeyCount: Int) : GeminiSpeedCheckState
+    data class Verified(
+        val modelUsed: String,
+        val latencyMs: Long,
+        val activeKeyCount: Int,
+        val providerBadge: String = "Gemini #1"
+    ) : GeminiSpeedCheckState
     data class Failed(val message: String) : GeminiSpeedCheckState
 }
 
@@ -160,6 +166,15 @@ class ManagerViewModel(
 
     private val _geminiSpeedCheckState = MutableStateFlow<GeminiSpeedCheckState>(GeminiSpeedCheckState.Idle)
     val geminiSpeedCheckState: StateFlow<GeminiSpeedCheckState> = _geminiSpeedCheckState.asStateFlow()
+
+    private val _keyStatuses = MutableStateFlow<Map<String, GeminiKeyStatusInfo>>(emptyMap())
+    val keyStatuses: StateFlow<Map<String, GeminiKeyStatusInfo>> = _keyStatuses.asStateFlow()
+
+    private val _testingKeyFingerprints = MutableStateFlow<Set<String>>(emptySet())
+    val testingKeyFingerprints: StateFlow<Set<String>> = _testingKeyFingerprints.asStateFlow()
+
+    private val _lastAiProviderBadge = MutableStateFlow("")
+    val lastAiProviderBadge: StateFlow<String> = _lastAiProviderBadge.asStateFlow()
 
     private val _scheduledJobs = MutableStateFlow<List<ScheduledJobRecord>>(emptyList())
     val scheduledJobs: StateFlow<List<ScheduledJobRecord>> = _scheduledJobs.asStateFlow()
@@ -350,6 +365,23 @@ class ManagerViewModel(
             studioSettingsStore.settings.collect { settings ->
                 _studioSettings.value = settings
                 telegramRepository.updateBaseUrl(settings.effectiveTelegramBaseUrl())
+                if (settings.lastAiProviderBadge.isNotBlank() && _lastAiProviderBadge.value.isBlank()) {
+                    _lastAiProviderBadge.value = settings.lastAiProviderBadge
+                }
+                refreshKeyStatusSnapshot(settings)
+            }
+        }
+        viewModelScope.launch {
+            aiRepository.lastProviderBadge.collect { badge ->
+                if (badge.isNotBlank()) {
+                    _lastAiProviderBadge.value = badge
+                    studioSettingsStore.recordAiProviderUsed(badge)
+                }
+            }
+        }
+        viewModelScope.launch {
+            aiRepository.keyStatusesVersion.collect {
+                refreshKeyStatusSnapshot(_studioSettings.value)
             }
         }
         viewModelScope.launch {
@@ -366,16 +398,35 @@ class ManagerViewModel(
         }
     }
 
+    private fun refreshKeyStatusSnapshot(settings: StudioSettings) {
+        val pool = AiContentRepository.mergeUniqueKeyPool(
+            primaryKey = if (GeminiConfig.isConfigured()) GeminiConfig.apiKey() else null,
+            extraKeys = settings.extraGeminiKeys
+        )
+        _keyStatuses.value = aiRepository.getKeyStatusSnapshot(pool)
+    }
+
+    fun getPrimaryGeminiKeyOrNull(): String? =
+        if (GeminiConfig.isConfigured()) GeminiConfig.apiKey() else null
+
     fun addExtraGeminiKey(rawKey: String) {
+        addExtraGeminiKeysBulk(rawKey)
+    }
+
+    fun addExtraGeminiKeysBulk(rawText: String) {
         viewModelScope.launch {
-            studioSettingsStore.addExtraGeminiKey(rawKey)
-                .onSuccess {
+            studioSettingsStore.addExtraGeminiKeysBulk(rawText)
+                .onSuccess { count ->
                     aiRepository.clearHealthCache()
                     _geminiSpeedCheckState.value = GeminiSpeedCheckState.Idle
-                    _toastMessage.value = "Backup Gemini key added and health cache refreshed."
+                    _toastMessage.value = if (count > 0) {
+                        "Added $count backup Gemini key(s) to pool."
+                    } else {
+                        "Key(s) already exist in your pool."
+                    }
                 }
                 .onFailure { err ->
-                    _toastMessage.value = err.localizedMessage ?: "Invalid Gemini API key."
+                    _toastMessage.value = err.localizedMessage ?: "Invalid Gemini API key(s)."
                 }
         }
     }
@@ -389,18 +440,47 @@ class ManagerViewModel(
         }
     }
 
+    fun testSingleGeminiKey(apiKey: String) {
+        val fp = AiContentRepository.keyFingerprint(apiKey)
+        if (fp in _testingKeyFingerprints.value) return
+        _testingKeyFingerprints.update { it + fp }
+        viewModelScope.launch {
+            try {
+                val res = aiRepository.testSingleGeminiKey(
+                    apiKey = apiKey,
+                    modelId = _studioSettings.value.effectiveGeminiModelId()
+                )
+                refreshKeyStatusSnapshot(_studioSettings.value)
+                _toastMessage.value = "Key ${StudioSettingsStore.maskKey(apiKey)} Active (${res.latencyMs} ms • ${res.modelUsed})"
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                refreshKeyStatusSnapshot(_studioSettings.value)
+                val safeMsg = GeminiConfig.redactSensitive(e.localizedMessage)
+                    .ifBlank { "Key test failed." }
+                _toastMessage.value = "Key ${StudioSettingsStore.maskKey(apiKey)}: $safeMsg"
+            } finally {
+                _testingKeyFingerprints.update { it - fp }
+            }
+        }
+    }
+
     fun testGeminiKeySpeed() {
         if (_geminiSpeedCheckState.value is GeminiSpeedCheckState.Checking) return
         _geminiSpeedCheckState.value = GeminiSpeedCheckState.Checking
         viewModelScope.launch {
             try {
+                val s = _studioSettings.value
                 val res = aiRepository.verifyApiKeySpeed(
-                    extraGeminiKeys = _studioSettings.value.extraGeminiKeys
+                    extraGeminiKeys = s.extraGeminiKeys,
+                    preferredModelId = s.effectiveGeminiModelId()
                 )
+                refreshKeyStatusSnapshot(s)
                 _geminiSpeedCheckState.value = GeminiSpeedCheckState.Verified(
                     modelUsed = res.modelUsed,
                     latencyMs = res.latencyMs,
-                    activeKeyCount = res.activeKeyCount
+                    activeKeyCount = res.activeKeyCount,
+                    providerBadge = res.providerBadge
                 )
             } catch (e: CancellationException) {
                 throw e
@@ -412,18 +492,61 @@ class ManagerViewModel(
         }
     }
 
+    fun setQuotaSaverMode(enabled: Boolean) {
+        viewModelScope.launch {
+            studioSettingsStore.setQuotaSaverMode(enabled)
+            _toastMessage.value = if (enabled) {
+                "Quota Saver ON: packs 6 photos/call sequentially."
+            } else {
+                "Turbo Mode ON: 3 parallel Vision batches."
+            }
+        }
+    }
+
+    fun startManualMcqEditor() {
+        _generationError.value = null
+        val topicHint = _formState.value.topicPrompt.trim().take(60).ifBlank { "Custom MCQ Quiz" }
+        val starter = QuizDraft(
+            topicTitle = topicHint,
+            items = listOf(
+                McqItem(
+                    question = "1. Write your question here",
+                    options = listOf("Option A", "Option B", "Option C", "Option D"),
+                    correctOptionIndex = 0,
+                    explanation = ""
+                )
+            )
+        )
+        _workflowStage.value = WorkflowStage.TemporaryPreview(
+            EphemeralDraft.Quiz(
+                draft = starter,
+                publishMode = _formState.value.quizPublishMode
+            )
+        )
+    }
+
     fun saveProviderSettings(
         enablePollinationsFallback: Boolean,
         huggingFaceToken: String,
         customTelegramBaseUrl: String,
-        schedulerWebhookUrl: String
+        schedulerWebhookUrl: String,
+        selectedGeminiModel: String = _studioSettings.value.selectedGeminiModel,
+        customGeminiModelId: String = _studioSettings.value.customGeminiModelId,
+        groqApiKey: String = _studioSettings.value.groqApiKey,
+        openRouterApiKey: String = _studioSettings.value.openRouterApiKey,
+        quotaSaverMode: Boolean = _studioSettings.value.quotaSaverMode
     ) {
         viewModelScope.launch {
             studioSettingsStore.saveProviderSettings(
                 enablePollinationsFallback = enablePollinationsFallback,
                 huggingFaceToken = huggingFaceToken,
                 customTelegramBaseUrl = customTelegramBaseUrl,
-                schedulerWebhookUrl = schedulerWebhookUrl
+                schedulerWebhookUrl = schedulerWebhookUrl,
+                selectedGeminiModel = selectedGeminiModel,
+                customGeminiModelId = customGeminiModelId,
+                groqApiKey = groqApiKey,
+                openRouterApiKey = openRouterApiKey,
+                quotaSaverMode = quotaSaverMode
             ).onSuccess {
                 _toastMessage.value = "Studio settings saved."
             }.onFailure { err ->
@@ -1006,7 +1129,10 @@ class ManagerViewModel(
                             topic = currentForm.topicPrompt,
                             category = currentForm.noticeCategory,
                             audience = currentForm.audience,
-                            extraGeminiKeys = s.extraGeminiKeys
+                            extraGeminiKeys = s.extraGeminiKeys,
+                            preferredModelId = s.effectiveGeminiModelId(),
+                            groqApiKey = s.groqApiKey,
+                            openRouterApiKey = s.openRouterApiKey
                         )
                         val attachedPoster = _composerPoster.value ?: if (currentForm.posterPrompt.isNotBlank()) {
                             try {
@@ -1049,6 +1175,8 @@ class ManagerViewModel(
                                 difficulty = currentForm.quizDifficulty,
                                 totalQuestionCount = currentForm.quizQuestionCount,
                                 extraGeminiKeys = s.extraGeminiKeys,
+                                preferredModelId = s.effectiveGeminiModelId(),
+                                quotaSaverMode = s.quotaSaverMode,
                                 onProgress = { progress ->
                                     val cur = _workflowStage.value
                                     if (cur is WorkflowStage.Generating) {
@@ -1093,7 +1221,10 @@ class ManagerViewModel(
                                 topic = currentForm.topicPrompt,
                                 difficulty = currentForm.quizDifficulty,
                                 questionCount = currentForm.quizQuestionCount,
-                                extraGeminiKeys = s.extraGeminiKeys
+                                extraGeminiKeys = s.extraGeminiKeys,
+                                preferredModelId = s.effectiveGeminiModelId(),
+                                groqApiKey = s.groqApiKey,
+                                openRouterApiKey = s.openRouterApiKey
                             )
                             val numbered = quiz.copy(items = McqJsonParser.renumberQuestions(quiz.items))
                             EphemeralDraft.Quiz(
@@ -1156,7 +1287,8 @@ class ManagerViewModel(
                     optionalFocusPrompt = form.topicPrompt,
                     difficulty = form.quizDifficulty,
                     questionCount = 3.coerceAtMost(AiContentRepository.MAX_QUIZ_QUESTIONS),
-                    extraGeminiKeys = s.extraGeminiKeys
+                    extraGeminiKeys = s.extraGeminiKeys,
+                    preferredModelId = s.effectiveGeminiModelId()
                 )
                 val currentStage = _workflowStage.value as? WorkflowStage.TemporaryPreview
                 val currentQuiz = currentStage?.draft as? EphemeralDraft.Quiz ?: return@launch

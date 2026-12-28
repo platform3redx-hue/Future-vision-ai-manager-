@@ -55,13 +55,63 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
 private const val TAG = "AiContentRepo"
 private const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+private const val GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+private const val OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
+private const val GROQ_FREE_MODEL = "llama-3.3-70b-versatile"
+private const val OPENROUTER_FREE_MODEL = "meta-llama/llama-3.3-70b-instruct:free"
+private const val OPENROUTER_FALLBACK_FREE_MODEL = "google/gemini-2.0-flash-exp:free"
 private const val PRIMARY_MODEL = "gemini-3.5-flash-lite"
 private const val FALLBACK_MODEL = "gemini-4-hydrogen"
-private const val PRIMARY_TIMEOUT_MS = 18_000L
-private const val FALLBACK_TIMEOUT_MS = 22_000L
+private const val PRIMARY_TIMEOUT_MS = 15_000L
+private const val FALLBACK_TIMEOUT_MS = 15_000L
 private const val IMAGE_TIMEOUT_MS = 45_000L
+
+data class GeminiModelOption(
+    val modelId: String,
+    val label: String,
+    val subtitle: String
+)
+
+enum class GeminiKeyState {
+    ACTIVE,
+    COOLDOWN,
+    INVALID
+}
+
+data class GeminiKeyStatusInfo(
+    val state: GeminiKeyState,
+    val cooldownUntilMs: Long = 0L,
+    val reason: String = ""
+) {
+    fun formatBadge(nowMs: Long = System.currentTimeMillis()): String = when (state) {
+        GeminiKeyState.ACTIVE -> "Active"
+        GeminiKeyState.INVALID -> "Invalid"
+        GeminiKeyState.COOLDOWN -> {
+            val remainingSec = ((cooldownUntilMs - nowMs) / 1000L).coerceAtLeast(0L)
+            if (remainingSec <= 0L) {
+                "Active"
+            } else {
+                val hours = remainingSec / 3600L
+                val minutes = (remainingSec % 3600L) / 60L
+                val seconds = remainingSec % 60L
+                when {
+                    hours > 0L -> "Cooldown ${hours}h ${minutes}m"
+                    minutes > 0L -> "Cooldown ${minutes}m ${seconds}s"
+                    else -> "Cooldown ${seconds}s"
+                }
+            }
+        }
+    }
+
+    fun isCoolingDown(nowMs: Long = System.currentTimeMillis()): Boolean =
+        state == GeminiKeyState.COOLDOWN && cooldownUntilMs > nowMs
+}
 
 data class BatchedQuizGenerationResult(
     val draft: QuizDraft,
@@ -72,7 +122,8 @@ data class BatchedQuizGenerationResult(
 data class GeminiSpeedCheckResult(
     val modelUsed: String,
     val latencyMs: Long,
-    val activeKeyCount: Int
+    val activeKeyCount: Int,
+    val providerBadge: String = "Gemini #1"
 )
 
 private class GeminiHttpException(
@@ -134,16 +185,140 @@ class AiContentRepository {
         })
     }
 
+    private val _lastProviderBadge = MutableStateFlow("")
+    val lastProviderBadge: StateFlow<String> = _lastProviderBadge.asStateFlow()
+
+    private val _keyStatusesVersion = MutableStateFlow(0L)
+    val keyStatusesVersion: StateFlow<Long> = _keyStatusesVersion.asStateFlow()
+
+    private fun recordProviderBadge(badge: String) {
+        if (badge.isNotBlank()) {
+            _lastProviderBadge.value = badge
+        }
+    }
+
+    private fun notifyKeyStatusesChanged() {
+        _keyStatusesVersion.value = System.currentTimeMillis()
+    }
+
+    fun getKeyStatusSnapshot(allKeys: List<String>, nowMs: Long = System.currentTimeMillis()): Map<String, GeminiKeyStatusInfo> {
+        val result = linkedMapOf<String, GeminiKeyStatusInfo>()
+        allKeys.forEach { key ->
+            val fp = keyFingerprint(key)
+            val entry = keyStatusByFingerprint[fp]
+            result[fp] = when {
+                entry == null -> GeminiKeyStatusInfo(GeminiKeyState.ACTIVE)
+                entry.state == GeminiKeyState.COOLDOWN && entry.cooldownUntilMs <= nowMs -> {
+                    keyStatusByFingerprint.remove(fp)
+                    GeminiKeyStatusInfo(GeminiKeyState.ACTIVE)
+                }
+                else -> entry
+            }
+        }
+        return result
+    }
+
     fun clearHealthCache() {
         slotCooldownUntilMs.clear()
+        keyStatusByFingerprint.clear()
         preferredFastModel.set(null)
+        notifyKeyStatusesChanged()
     }
 
     /**
-     * Sends a tiny 1-token JSON ping to confirm the updated Gemini API key works
+     * Tests one specific Gemini API key directly against [modelId] so every key in the
+     * pool displays a live Active / Cooldown / Invalid status pill.
+     */
+    suspend fun testSingleGeminiKey(
+        apiKey: String,
+        modelId: String = PRIMARY_MODEL
+    ): GeminiSpeedCheckResult {
+        val cleanKey = apiKey.trim()
+        val cleanModel = modelId.trim().ifBlank { PRIMARY_MODEL }
+        if (cleanKey.isBlank()) {
+            throw IllegalArgumentException("Key is empty.")
+        }
+        val pingSchema = JSONObject().apply {
+            put("type", "OBJECT")
+            put("properties", JSONObject().apply {
+                put("ok", JSONObject().put("type", "BOOLEAN"))
+            })
+            put("required", JSONArray(listOf("ok")))
+        }
+        val pingPayload = buildRequestPayload(
+            systemInstruction = "Return {\"ok\":true}.",
+            userPrompt = "ping",
+            schema = pingSchema,
+            maxOutputTokens = 32,
+            thinkingLevel = "MINIMAL"
+        )
+        val fp = keyFingerprint(cleanKey)
+        val startedMs = System.currentTimeMillis()
+        try {
+            val text = try {
+                withTimeout(10_000L) {
+                    executeGeminiRequest(cleanModel, pingPayload, apiKeyOverride = cleanKey)
+                }
+            } catch (e: GeminiHttpException) {
+                val lower = e.message.lowercase()
+                if (e.statusCode == 400 && ("thinking" in lower || "unknown name" in lower || "invalid argument" in lower)) {
+                    withTimeout(10_000L) {
+                        executeGeminiRequest(cleanModel, stripThinkingConfig(pingPayload), apiKeyOverride = cleanKey)
+                    }
+                } else {
+                    throw e
+                }
+            }
+            if (text.isBlank()) {
+                throw IllegalStateException("Empty ping response.")
+            }
+            val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+            markSlotHealthy(cleanModel, cleanKey)
+            keyStatusByFingerprint[fp] = GeminiKeyStatusInfo(GeminiKeyState.ACTIVE)
+            notifyKeyStatusesChanged()
+            return GeminiSpeedCheckResult(
+                modelUsed = cleanModel,
+                latencyMs = elapsedMs,
+                activeKeyCount = 1,
+                providerBadge = "Gemini"
+            )
+        } catch (e: GeminiHttpException) {
+            val lower = e.message.lowercase()
+            val nowMs = System.currentTimeMillis()
+            when {
+                e.statusCode in setOf(401, 403) -> {
+                    keyStatusByFingerprint[fp] = GeminiKeyStatusInfo(
+                        state = GeminiKeyState.INVALID,
+                        reason = "Invalid or unauthorized key"
+                    )
+                }
+                e.statusCode == 429 || "resource_exhausted" in lower || "quota" in lower -> {
+                    val cooldownMs = parseRetryCooldownMs(e.rawErrorBody, e.message)
+                    keyStatusByFingerprint[fp] = GeminiKeyStatusInfo(
+                        state = GeminiKeyState.COOLDOWN,
+                        cooldownUntilMs = nowMs + cooldownMs,
+                        reason = "Quota / rate limit reached"
+                    )
+                }
+            }
+            notifyKeyStatusesChanged()
+            throw IllegalStateException(
+                redactAllKeys(e.message, listOf(cleanKey))
+                    .ifBlank { "HTTP ${e.statusCode}" }
+            )
+        } catch (e: TimeoutCancellationException) {
+            throw IllegalStateException("Timed out after 10s.")
+        }
+    }
+
+    /**
+     * Sends a tiny 1-token JSON ping to confirm the active Gemini API key pool works
      * and measure live round-trip latency while warming the TLS pool and fastest model hint.
      */
-    suspend fun verifyApiKeySpeed(extraGeminiKeys: List<String> = emptyList()): GeminiSpeedCheckResult {
+    suspend fun verifyApiKeySpeed(
+        extraGeminiKeys: List<String> = emptyList(),
+        preferredModelId: String = PRIMARY_MODEL
+    ): GeminiSpeedCheckResult {
         clearHealthCache()
         val keyPool = buildGeminiKeyPool(extraGeminiKeys)
         if (keyPool.isEmpty()) {
@@ -164,18 +339,21 @@ class AiContentRepository {
             thinkingLevel = "MINIMAL"
         )
         val startedMs = System.currentTimeMillis()
-        val (_, usedModel) = executePayloadsWithFallbackDetailed(
+        val (_, usedModel, badge) = executePayloadsWithFallbackDetailed(
             primaryPayload = pingPayload,
             fallbackPayload = pingPayload,
             primaryTimeoutMs = 10_000L,
             fallbackTimeoutMs = 10_000L,
-            extraGeminiKeys = extraGeminiKeys
+            extraGeminiKeys = extraGeminiKeys,
+            preferredModelId = preferredModelId
         )
         val elapsedMs = (System.currentTimeMillis() - startedMs).coerceAtLeast(1L)
+        recordProviderBadge(badge)
         return GeminiSpeedCheckResult(
             modelUsed = usedModel,
             latencyMs = elapsedMs,
-            activeKeyCount = keyPool.size
+            activeKeyCount = keyPool.size,
+            providerBadge = badge
         )
     }
 
@@ -426,62 +604,76 @@ class AiContentRepository {
         fallbackPayload: JSONObject,
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
-        extraGeminiKeys: List<String> = emptyList()
-    ): String = executePayloadsWithFallbackDetailed(
-        primaryPayload = primaryPayload,
-        fallbackPayload = fallbackPayload,
-        primaryTimeoutMs = primaryTimeoutMs,
-        fallbackTimeoutMs = fallbackTimeoutMs,
-        extraGeminiKeys = extraGeminiKeys
-    ).first
+        extraGeminiKeys: List<String> = emptyList(),
+        preferredModelId: String = PRIMARY_MODEL
+    ): String {
+        val result = executePayloadsWithFallbackDetailed(
+            primaryPayload = primaryPayload,
+            fallbackPayload = fallbackPayload,
+            primaryTimeoutMs = primaryTimeoutMs,
+            fallbackTimeoutMs = fallbackTimeoutMs,
+            extraGeminiKeys = extraGeminiKeys,
+            preferredModelId = preferredModelId
+        )
+        recordProviderBadge(result.third)
+        return result.first
+    }
 
     private suspend fun executePayloadsWithFallbackDetailed(
         primaryPayload: JSONObject,
         fallbackPayload: JSONObject,
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
-        extraGeminiKeys: List<String> = emptyList()
-    ): Pair<String, String> {
+        extraGeminiKeys: List<String> = emptyList(),
+        preferredModelId: String = PRIMARY_MODEL
+    ): Triple<String, String, String> {
         val keyPool = buildGeminiKeyPool(extraGeminiKeys)
         if (keyPool.isEmpty()) {
             throw IllegalStateException(
-                "GEMINI_API_KEY is not configured. Add it in the AI Studio Secrets panel and rebuild."
+                "GEMINI_API_KEY is not configured. Add one or more Gemini keys in Studio Settings."
             )
         }
 
-        val baseChain = listOf(
-            Triple(PRIMARY_MODEL, primaryPayload, primaryTimeoutMs),
-            Triple(FALLBACK_MODEL, fallbackPayload, fallbackTimeoutMs)
-        )
-        // Promote the last fast, healthy model to position 0 for instant 0ms-overhead routing.
-        val stickyModel = preferredFastModel.get()
-        val modelChain = if (stickyModel != null) {
-            val preferred = baseChain.filter { it.first == stickyModel }
-            val rest = baseChain.filterNot { it.first == stickyModel }
-            preferred + rest
-        } else {
-            baseChain
+        val cleanPreferred = preferredModelId.trim().ifBlank { PRIMARY_MODEL }
+        val baseChain = buildList {
+            add(Triple(cleanPreferred, primaryPayload, primaryTimeoutMs))
+            if (cleanPreferred != PRIMARY_MODEL) {
+                add(Triple(PRIMARY_MODEL, primaryPayload, primaryTimeoutMs))
+            }
+            if (cleanPreferred != FALLBACK_MODEL) {
+                add(Triple(FALLBACK_MODEL, fallbackPayload, fallbackTimeoutMs))
+            }
         }
+        val modelChain = baseChain
+        val keyIndexMap = keyPool.withIndex().associate { (i, k) -> k to (i + 1) }
 
         val nowMs = System.currentTimeMillis()
-        // Build ordered attempts: healthy slots first (always prioritizing fresh primary key #0),
-        // keeping cooled-down slots only as last-resort fallback so dead keys never slow requests down.
         val healthyAttempts = mutableListOf<Pair<Triple<String, JSONObject, Long>, String>>()
         val cooldownAttempts = mutableListOf<Pair<Triple<String, JSONObject, Long>, String>>()
         for (modelEntry in modelChain) {
             for (key in keyPool) {
+                val fp = keyFingerprint(key)
+                val keyStatus = keyStatusByFingerprint[fp]
+                val isKeyInvalid = keyStatus?.state == GeminiKeyState.INVALID
+                val isKeyCooling = keyStatus?.isCoolingDown(nowMs) == true
+                if (isKeyInvalid) continue
                 val pair = modelEntry to key
-                if (isSlotCoolingDown(modelEntry.first, key, nowMs)) {
+                if (isKeyCooling || isSlotCoolingDown(modelEntry.first, key, nowMs)) {
                     cooldownAttempts.add(pair)
                 } else {
                     healthyAttempts.add(pair)
                 }
             }
         }
+        // Always prefer healthy slots first; only retry cooled slots sparingly if none are healthy
         val attemptPlan = if (healthyAttempts.isNotEmpty()) {
-            healthyAttempts + cooldownAttempts.take(2)
+            healthyAttempts
         } else {
-            healthyAttempts + cooldownAttempts
+            cooldownAttempts.take(2)
+        }
+
+        if (attemptPlan.isEmpty()) {
+            throw IllegalStateException("All configured Gemini keys are marked Invalid or in quota cooldown.")
         }
 
         var lastError: Exception? = null
@@ -490,6 +682,9 @@ class AiContentRepository {
         for ((planIdx, slot) in attemptPlan.withIndex()) {
             val (modelEntry, activeKey) = slot
             val (modelName, payload, timeoutMs) = modelEntry
+            val keyNum = keyIndexMap[activeKey] ?: 1
+            val badge = "Gemini #$keyNum"
+            val fp = keyFingerprint(activeKey)
             val skipThinking = modelName in thinkingUnsupportedModels
 
             try {
@@ -498,19 +693,23 @@ class AiContentRepository {
                     executeGeminiRequest(modelName, effectivePayload, apiKeyOverride = activeKey)
                 }
                 markSlotHealthy(modelName, activeKey)
-                return text to modelName
+                keyStatusByFingerprint[fp] = GeminiKeyStatusInfo(GeminiKeyState.ACTIVE)
+                notifyKeyStatusesChanged()
+                recordProviderBadge(badge)
+                return Triple(text, modelName, badge)
             } catch (e: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
                 lastError = e
                 markSlotCooldown(modelName, activeKey, COOLDOWN_TIMEOUT_MS)
-                Log.w(TAG, "Gemini model $modelName timed out after ${timeoutMs}ms; switching immediately.")
+                Log.w(TAG, "Gemini $badge ($modelName) timed out after ${timeoutMs}ms; switching key/model.")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: GeminiHttpException) {
                 lastError = e
                 val lower = e.message.lowercase()
                 val isThinkingUnsupported = e.statusCode == 400 &&
-                    ("thinking" in lower || "unknown name" in lower || "invalid argument" in lower)
+                    ("thinking" in lower || "unknown name" in lower || "invalid argument" in lower) &&
+                    "no longer available" !in lower
                 if (isThinkingUnsupported && modelName !in thinkingUnsupportedModels) {
                     thinkingUnsupportedModels.add(modelName)
                     try {
@@ -518,7 +717,10 @@ class AiContentRepository {
                             executeGeminiRequest(modelName, stripThinkingConfig(payload), apiKeyOverride = activeKey)
                         }
                         markSlotHealthy(modelName, activeKey)
-                        return text to modelName
+                        keyStatusByFingerprint[fp] = GeminiKeyStatusInfo(GeminiKeyState.ACTIVE)
+                        notifyKeyStatusesChanged()
+                        recordProviderBadge(badge)
+                        return Triple(text, modelName, badge)
                     } catch (retryCancel: CancellationException) {
                         throw retryCancel
                     } catch (retryErr: Exception) {
@@ -527,11 +729,33 @@ class AiContentRepository {
                 }
                 val isAuthFailure = e.statusCode in setOf(401, 403)
                 val isModelMissing = e.statusCode == 404 || "no longer available" in lower
-                val isQuota = e.statusCode == 429 || "resource_exhausted" in lower || "quota" in lower
+                val isQuota = e.statusCode == 429 || "resource_exhausted" in lower || "quota" in lower || "limit: 20" in lower
+                val loopNow = System.currentTimeMillis()
                 when {
-                    isAuthFailure || isModelMissing -> markSlotCooldown(modelName, activeKey, COOLDOWN_HARD_ERROR_MS)
-                    isQuota -> markSlotCooldown(modelName, activeKey, COOLDOWN_QUOTA_MS)
-                    e.statusCode in setOf(500, 503, 504) -> markSlotCooldown(modelName, activeKey, COOLDOWN_TIMEOUT_MS)
+                    isAuthFailure -> {
+                        markSlotCooldown(modelName, activeKey, COOLDOWN_HARD_ERROR_MS, loopNow)
+                        keyStatusByFingerprint[fp] = GeminiKeyStatusInfo(
+                            state = GeminiKeyState.INVALID,
+                            reason = "Invalid or unauthorized key"
+                        )
+                        notifyKeyStatusesChanged()
+                    }
+                    isQuota -> {
+                        val cooldownMs = parseRetryCooldownMs(e.rawErrorBody, e.message)
+                        markSlotCooldown(modelName, activeKey, cooldownMs, loopNow)
+                        keyStatusByFingerprint[fp] = GeminiKeyStatusInfo(
+                            state = GeminiKeyState.COOLDOWN,
+                            cooldownUntilMs = loopNow + cooldownMs,
+                            reason = "Quota / rate limit reached"
+                        )
+                        notifyKeyStatusesChanged()
+                    }
+                    isModelMissing -> {
+                        markSlotCooldown(modelName, activeKey, COOLDOWN_HARD_ERROR_MS, loopNow)
+                    }
+                    e.statusCode in setOf(500, 503, 504) -> {
+                        markSlotCooldown(modelName, activeKey, COOLDOWN_TIMEOUT_MS, loopNow)
+                    }
                 }
                 val canFailOver = isQuota || isModelMissing || e.statusCode in setOf(500, 503, 504) ||
                     (isAuthFailure && planIdx < attemptPlan.lastIndex)
@@ -540,7 +764,7 @@ class AiContentRepository {
                         redactAllKeys(e.message, keyPool).ifBlank { "Gemini API error (HTTP ${e.statusCode})." }
                     )
                 }
-                Log.w(TAG, "Gemini model $modelName hit HTTP ${e.statusCode}; failing over immediately.")
+                Log.w(TAG, "Gemini $badge ($modelName) hit HTTP ${e.statusCode}; rotating immediately.")
             } catch (e: Exception) {
                 lastError = e
                 if (!isTransientFailure(e)) {
@@ -555,13 +779,90 @@ class AiContentRepository {
 
         val err = lastError
         val safeMsg = when (err) {
-            is TimeoutCancellationException -> "Request timed out (${PRIMARY_TIMEOUT_MS / 1000}s). Tap Retry Now or check your network."
+            is TimeoutCancellationException -> "Request timed out (15s) across available Gemini keys. Tap Retry Now or switch key."
             is GeminiHttpException -> redactAllKeys(err.message, keyPool)
-                .ifBlank { "Gemini quota/rate limit reached (HTTP ${err.statusCode}). Check your API key in Settings." }
+                .ifBlank { "Gemini quota/rate limit reached (HTTP ${err.statusCode}). Add a backup key or Groq/OpenRouter key in Settings." }
             else -> redactAllKeys(err?.localizedMessage.orEmpty(), keyPool)
-                .ifBlank { "All configured Gemini models failed. Please try again." }
+                .ifBlank { "All configured Gemini keys failed or are in cooldown. Please try again or use Manual Editor." }
         }
         throw IllegalStateException(safeMsg)
+    }
+
+    private suspend fun executeOpenAiCompatJson(
+        endpointUrl: String,
+        modelName: String,
+        apiKey: String,
+        systemInstruction: String,
+        userPrompt: String,
+        maxOutputTokens: Int,
+        extraHeaders: Map<String, String> = emptyMap(),
+        providerBadge: String
+    ): String {
+        val body = JSONObject().apply {
+            put("model", modelName)
+            put("temperature", 0.2)
+            put("max_tokens", maxOutputTokens.coerceIn(256, 4096))
+            put("response_format", JSONObject().put("type", "json_object"))
+            put("messages", JSONArray().apply {
+                put(JSONObject().apply {
+                    put("role", "system")
+                    put("content", systemInstruction)
+                })
+                put(JSONObject().apply {
+                    put("role", "user")
+                    put("content", userPrompt)
+                })
+            })
+        }
+        val reqBuilder = Request.Builder()
+            .url(endpointUrl)
+            .header("Authorization", "Bearer ${apiKey.trim()}")
+            .header("Content-Type", "application/json")
+            .post(body.toString().toRequestBody(jsonMediaType))
+        extraHeaders.forEach { (k, v) -> reqBuilder.header(k, v) }
+
+        return withTimeout(PRIMARY_TIMEOUT_MS) {
+            suspendCancellableCoroutine { cont ->
+                val call = fastOkHttpClient.newCall(reqBuilder.build())
+                cont.invokeOnCancellation { call.cancel() }
+                call.enqueue(object : Callback {
+                    override fun onFailure(call: Call, e: IOException) {
+                        if (cont.isActive) cont.resumeWithException(e)
+                    }
+
+                    override fun onResponse(call: Call, response: Response) {
+                        response.use { res ->
+                            try {
+                                val raw = res.body?.string().orEmpty()
+                                if (!res.isSuccessful) {
+                                    val msg = try {
+                                        JSONObject(raw).optJSONObject("error")?.optString("message").orEmpty()
+                                    } catch (_: Exception) {
+                                        ""
+                                    }
+                                    val safe = redactAllKeys(msg, listOf(apiKey))
+                                        .ifBlank { "$providerBadge returned HTTP ${res.code}" }
+                                    if (cont.isActive) cont.resumeWithException(IOException(safe))
+                                    return
+                                }
+                                val json = JSONObject(raw)
+                                val content = json.optJSONArray("choices")
+                                    ?.optJSONObject(0)
+                                    ?.optJSONObject("message")
+                                    ?.optString("content")
+                                    .orEmpty()
+                                if (content.isBlank()) {
+                                    throw IllegalStateException("$providerBadge returned empty content.")
+                                }
+                                if (cont.isActive) cont.resume(content)
+                            } catch (e: Exception) {
+                                if (cont.isActive) cont.resumeWithException(e)
+                            }
+                        }
+                    }
+                })
+            }
+        }
     }
 
     private suspend fun generateJsonWithFallback(
@@ -571,7 +872,10 @@ class AiContentRepository {
         maxOutputTokens: Int,
         primaryTimeoutMs: Long = PRIMARY_TIMEOUT_MS,
         fallbackTimeoutMs: Long = FALLBACK_TIMEOUT_MS,
-        extraGeminiKeys: List<String> = emptyList()
+        extraGeminiKeys: List<String> = emptyList(),
+        preferredModelId: String = PRIMARY_MODEL,
+        groqApiKey: String = "",
+        openRouterApiKey: String = ""
     ): String {
         val primaryPayload = buildRequestPayload(
             systemInstruction = systemInstruction,
@@ -587,22 +891,86 @@ class AiContentRepository {
             maxOutputTokens = maxOutputTokens,
             thinkingLevel = "LOW"
         )
-        return executePayloadsWithFallback(
-            primaryPayload = primaryPayload,
-            fallbackPayload = fallbackPayload,
-            primaryTimeoutMs = primaryTimeoutMs,
-            fallbackTimeoutMs = fallbackTimeoutMs,
-            extraGeminiKeys = extraGeminiKeys
-        )
+        var geminiFailure: Exception? = null
+        try {
+            return executePayloadsWithFallback(
+                primaryPayload = primaryPayload,
+                fallbackPayload = fallbackPayload,
+                primaryTimeoutMs = primaryTimeoutMs,
+                fallbackTimeoutMs = fallbackTimeoutMs,
+                extraGeminiKeys = extraGeminiKeys,
+                preferredModelId = preferredModelId
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            geminiFailure = e
+        }
+
+        // Secondary free text fallback #1: Groq Free
+        val cleanGroq = groqApiKey.trim()
+        if (cleanGroq.isNotBlank()) {
+            try {
+                val res = executeOpenAiCompatJson(
+                    endpointUrl = GROQ_CHAT_URL,
+                    modelName = GROQ_FREE_MODEL,
+                    apiKey = cleanGroq,
+                    systemInstruction = "$systemInstruction Return strict valid JSON only matching schema.",
+                    userPrompt = userPrompt,
+                    maxOutputTokens = maxOutputTokens,
+                    providerBadge = "Groq Free"
+                )
+                recordProviderBadge("Groq Free")
+                return res
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Groq fallback failed: ${e.javaClass.simpleName}")
+            }
+        }
+
+        // Secondary free text fallback #2: OpenRouter Free
+        val cleanOpenRouter = openRouterApiKey.trim()
+        if (cleanOpenRouter.isNotBlank()) {
+            val orHeaders = mapOf(
+                "HTTP-Referer" to "https://futurevision.aimanager.app",
+                "X-Title" to "Future Vision AI Manager"
+            )
+            for (model in listOf(OPENROUTER_FREE_MODEL, OPENROUTER_FALLBACK_FREE_MODEL)) {
+                try {
+                    val res = executeOpenAiCompatJson(
+                        endpointUrl = OPENROUTER_CHAT_URL,
+                        modelName = model,
+                        apiKey = cleanOpenRouter,
+                        systemInstruction = "$systemInstruction Return strict valid JSON only matching schema.",
+                        userPrompt = userPrompt,
+                        maxOutputTokens = maxOutputTokens,
+                        extraHeaders = orHeaders,
+                        providerBadge = "OpenRouter Free"
+                    )
+                    recordProviderBadge("OpenRouter Free")
+                    return res
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "OpenRouter fallback ($model) failed: ${e.javaClass.simpleName}")
+                }
+            }
+        }
+
+        throw geminiFailure ?: IllegalStateException("All AI providers failed. Use Manual MCQ Editor or add a backup key.")
     }
 
     suspend fun generateNotice(
         topic: String,
         category: NoticeCategory,
         audience: String,
-        extraGeminiKeys: List<String> = emptyList()
+        extraGeminiKeys: List<String> = emptyList(),
+        preferredModelId: String = PRIMARY_MODEL,
+        groqApiKey: String = "",
+        openRouterApiKey: String = ""
     ): NoticeDraft {
-        val instruction = "Academic Telegram notice writer. Return concise JSON only, no filler, under 1500 chars."
+        val instruction = "Academic Telegram notice writer. Return concise JSON only with keys title,category,audience,body,actionNote. Under 1500 chars."
 
         val prompt = buildString {
             append("Cat:${category.label}")
@@ -615,7 +983,10 @@ class AiContentRepository {
             userPrompt = prompt,
             schema = buildNoticeSchemaJson(),
             maxOutputTokens = 1024,
-            extraGeminiKeys = extraGeminiKeys
+            extraGeminiKeys = extraGeminiKeys,
+            preferredModelId = preferredModelId,
+            groqApiKey = groqApiKey,
+            openRouterApiKey = openRouterApiKey
         )
 
         if (jsonString.isBlank()) {
@@ -648,7 +1019,10 @@ class AiContentRepository {
         topic: String,
         difficulty: QuizDifficulty,
         questionCount: Int,
-        extraGeminiKeys: List<String> = emptyList()
+        extraGeminiKeys: List<String> = emptyList(),
+        preferredModelId: String = PRIMARY_MODEL,
+        groqApiKey: String = "",
+        openRouterApiKey: String = ""
     ): QuizDraft {
         val clampedCount = clampQuizCount(questionCount)
         val instruction = "Fast Telegram MCQ generator. Return compact JSON {t,c,items:[{q,o,a,e}]}. " +
@@ -664,7 +1038,10 @@ class AiContentRepository {
             maxOutputTokens = tokenBudget,
             primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
             fallbackTimeoutMs = FALLBACK_TIMEOUT_MS,
-            extraGeminiKeys = extraGeminiKeys
+            extraGeminiKeys = extraGeminiKeys,
+            preferredModelId = preferredModelId,
+            groqApiKey = groqApiKey,
+            openRouterApiKey = openRouterApiKey
         )
 
         return parseQuizDraftJson(
@@ -695,7 +1072,8 @@ class AiContentRepository {
         optionalFocusPrompt: String,
         difficulty: QuizDifficulty,
         questionCount: Int,
-        extraGeminiKeys: List<String> = emptyList()
+        extraGeminiKeys: List<String> = emptyList(),
+        preferredModelId: String = PRIMARY_MODEL
     ): QuizDraft {
         val validImages = batchImages.filter { it.imageBytes.isNotEmpty() }
         if (validImages.isEmpty()) {
@@ -738,7 +1116,8 @@ class AiContentRepository {
             fallbackPayload = fallbackPayload,
             primaryTimeoutMs = PRIMARY_TIMEOUT_MS,
             fallbackTimeoutMs = FALLBACK_TIMEOUT_MS,
-            extraGeminiKeys = extraGeminiKeys
+            extraGeminiKeys = extraGeminiKeys,
+            preferredModelId = preferredModelId
         )
         Log.i(TAG, "Image batch (${validImages.size} photo(s)) extracted to MCQ draft in memory.")
         return parseQuizDraftJson(
@@ -748,11 +1127,10 @@ class AiContentRepository {
     }
 
     /**
-     * Unlimited-photo ultra-fast parallel batched Notes-to-MCQ pipeline:
-     * Splits photos into compact chunks of NOTES_BATCH_SIZE (3 images max per request),
-     * processes with concurrency pool of NOTES_MAX_CONCURRENCY (3 active requests),
-     * emits progressive merged/deduplicated drafts as soon as Batch 1 finishes via [onPartialResult],
-     * and isolates any failed batch for retry without aborting the rest of the quiz.
+     * Unlimited-photo Notes-to-MCQ pipeline:
+     * - Quota Saver ON (default): packs up to 6 compressed photos/request with concurrency = 1 (sequential),
+     *   protecting free-tier daily limits (limit: 20).
+     * - Turbo Mode (quotaSaverMode = false): 3 photos/batch with concurrency = 3 (parallel fast).
      */
     suspend fun generateQuizFromImagesBatched(
         allImages: List<QuizSourceImage>,
@@ -760,15 +1138,17 @@ class AiContentRepository {
         difficulty: QuizDifficulty,
         totalQuestionCount: Int,
         extraGeminiKeys: List<String> = emptyList(),
-        batchSize: Int = NOTES_BATCH_SIZE,
-        maxConcurrency: Int = NOTES_MAX_CONCURRENCY,
+        preferredModelId: String = PRIMARY_MODEL,
+        quotaSaverMode: Boolean = true,
+        batchSize: Int = if (quotaSaverMode) QUOTA_SAVER_BATCH_SIZE else NOTES_BATCH_SIZE,
+        maxConcurrency: Int = if (quotaSaverMode) QUOTA_SAVER_CONCURRENCY else NOTES_MAX_CONCURRENCY,
         onProgress: (NotesBatchProgress) -> Unit = {},
         onPartialResult: suspend (QuizDraft, NotesBatchProgress) -> Unit = { _, _ -> }
     ): BatchedQuizGenerationResult = coroutineScope {
         if (allImages.isEmpty()) {
             throw IllegalArgumentException("Upload at least one notes photo first.")
         }
-        val safeBatchSize = batchSize.coerceIn(1, 3)
+        val safeBatchSize = batchSize.coerceIn(1, 8)
         val targetTotal = clampQuizCount(totalQuestionCount)
         val chunks = allImages.chunked(safeBatchSize)
         val totalBatches = chunks.size
@@ -809,7 +1189,8 @@ class AiContentRepository {
                             optionalFocusPrompt = optionalFocusPrompt,
                             difficulty = difficulty,
                             questionCount = perBatchTarget[idx],
-                            extraGeminiKeys = extraGeminiKeys
+                            extraGeminiKeys = extraGeminiKeys,
+                            preferredModelId = preferredModelId
                         )
                         val done = completedCounter.incrementAndGet()
                         val (partialMerged, progressSnapshot) = mergeMutex.withLock {
@@ -1491,16 +1872,51 @@ class AiContentRepository {
     }
 
     companion object {
+        const val PRIMARY_MODEL_ID = PRIMARY_MODEL
+        const val FALLBACK_MODEL_ID = FALLBACK_MODEL
         const val MAX_QUIZ_QUESTIONS = 20
         const val NOTES_BATCH_SIZE = 3
         const val NOTES_MAX_CONCURRENCY = 3
+        const val QUOTA_SAVER_BATCH_SIZE = 6
+        const val QUOTA_SAVER_CONCURRENCY = 1
+
+        val AVAILABLE_GEMINI_MODELS = listOf(
+            GeminiModelOption(
+                modelId = "gemini-3.5-flash-lite",
+                label = "Gemini 3.5 Flash-Lite",
+                subtitle = "Fast default (new & existing keys)"
+            ),
+            GeminiModelOption(
+                modelId = "gemini-4-hydrogen",
+                label = "Gemini 4 Hydrogen",
+                subtitle = "Smart fallback"
+            ),
+            GeminiModelOption(
+                modelId = "gemini-2.5-flash",
+                label = "Gemini 2.5 Flash",
+                subtitle = "Legacy fast (older keys)"
+            ),
+            GeminiModelOption(
+                modelId = "gemini-2.5-flash-lite",
+                label = "Gemini 2.5 Flash-Lite",
+                subtitle = "Legacy lite (older keys)"
+            )
+        )
 
         private const val COOLDOWN_TIMEOUT_MS = 45_000L
         private const val COOLDOWN_QUOTA_MS = 60_000L
+        private const val COOLDOWN_DAILY_QUOTA_MS = 15L * 60_000L
         private const val COOLDOWN_HARD_ERROR_MS = 5L * 60_000L
 
         internal val slotCooldownUntilMs = ConcurrentHashMap<String, Long>()
+        internal val keyStatusByFingerprint = ConcurrentHashMap<String, GeminiKeyStatusInfo>()
         internal val preferredFastModel = AtomicReference<String?>(null)
+
+        fun keyFingerprint(apiKey: String): String {
+            val clean = apiKey.trim()
+            if (clean.isBlank()) return "empty"
+            return "${clean.takeLast(4)}_${clean.hashCode().toUInt().toString(16)}"
+        }
 
         internal fun slotKey(modelName: String, apiKey: String): String =
             "$modelName#${apiKey.hashCode()}"
@@ -1562,7 +1978,7 @@ class AiContentRepository {
         fun clampQuizCount(count: Int): Int = count.coerceIn(1, MAX_QUIZ_QUESTIONS)
 
         private val RETRY_IN_SECONDS_REGEX = Regex(
-            """Please retry in\s+(?:(\d+)m\s*)?([0-9]+(?:\.[0-9]+)?)s""",
+            """Please retry in\s+(?:(\d+)h\s*)?(?:(\d+)m\s*)?([0-9]+(?:\.[0-9]+)?)s""",
             RegexOption.IGNORE_CASE
         )
         private val RETRY_DELAY_JSON_REGEX = Regex("""([0-9]+(?:\.[0-9]+)?)s""")
@@ -1643,11 +2059,27 @@ class AiContentRepository {
             )
         }
 
+        fun parseRetryCooldownMs(rawBody: String, fallbackMessage: String = ""): Long {
+            val fromMsg = parseRetryAfterSeconds(fallbackMessage)
+            val fromBody = parseRetryAfterSeconds(rawBody)
+            val secs = fromMsg ?: fromBody
+            if (secs != null && secs > 0) {
+                return (secs * 1000L).coerceIn(5_000L, 24L * 3600_000L)
+            }
+            val combined = "$fallbackMessage $rawBody".lowercase()
+            return if ("perday" in combined || "per day" in combined || "limit: 20" in combined || "daily" in combined) {
+                COOLDOWN_DAILY_QUOTA_MS
+            } else {
+                COOLDOWN_QUOTA_MS
+            }
+        }
+
         fun parseRetryAfterSeconds(text: String): Int? {
             val match = RETRY_IN_SECONDS_REGEX.find(text) ?: return null
-            val minutes = match.groupValues[1].toIntOrNull() ?: 0
-            val seconds = match.groupValues[2].toDoubleOrNull() ?: 0.0
-            return (minutes * 60) + kotlin.math.ceil(seconds).toInt()
+            val hours = match.groupValues[1].toIntOrNull() ?: 0
+            val minutes = match.groupValues[2].toIntOrNull() ?: 0
+            val seconds = match.groupValues[3].toDoubleOrNull() ?: 0.0
+            return (hours * 3600) + (minutes * 60) + kotlin.math.ceil(seconds).toInt()
         }
     }
 }

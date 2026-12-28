@@ -849,4 +849,33 @@ class PolicyAndWorkflowUnitTest {
         assertEquals(pool[0], com.example.data.AiContentRepository.orderKeysByHealth(repoModel, pool, nowMs = now + 1_000L)[0])
         assertEquals(repoModel, com.example.data.AiContentRepository.preferredFastModel.get())
     }
+
+    @Test
+    fun bulkKeyParser_and_retryCooldownParser_handleMultiLineAndHours() {
+        val parsed = com.example.data.StudioSettingsStore.parseBulkKeys(
+            """
+            AIzaKeyOne_0000000000001
+            short
+            AIzaKeyTwo_0000000000002, AIzaKeyOne_0000000000001
+            AIzaKeyThree_00000000003
+            """.trimIndent()
+        )
+        assertEquals(3, parsed.size)
+        assertEquals("AIzaKeyOne_0000000000001", parsed[0])
+        assertEquals("AIzaKeyTwo_0000000000002", parsed[1])
+        assertEquals("AIzaKeyThree_00000000003", parsed[2])
+
+        assertEquals(3730, com.example.data.AiContentRepository.parseRetryAfterSeconds("Please retry in 1h 2m 10s"))
+        assertEquals(3_730_000L, com.example.data.AiContentRepository.parseRetryCooldownMs("", "Please retry in 1h 2m 10s"))
+        assertEquals(15L * 60_000L, com.example.data.AiContentRepository.parseRetryCooldownMs("", "Quota exceeded limit: 20 per day"))
+
+        val now = 1_000_000L
+        val cooling = com.example.data.GeminiKeyStatusInfo(
+            state = com.example.data.GeminiKeyState.COOLDOWN,
+            cooldownUntilMs = now + (2 * 3600 + 14 * 60) * 1000L
+        )
+        assertEquals("Cooldown 2h 14m", cooling.formatBadge(now))
+        assertEquals("Invalid", com.example.data.GeminiKeyStatusInfo(com.example.data.GeminiKeyState.INVALID).formatBadge(now))
+        assertEquals("Active", com.example.data.GeminiKeyStatusInfo(com.example.data.GeminiKeyState.ACTIVE).formatBadge(now))
+    }
 }

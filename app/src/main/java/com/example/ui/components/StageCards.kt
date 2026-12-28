@@ -77,6 +77,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -157,6 +158,10 @@ fun ComposeStageCard(
     onProceedGalleryToPreviewClick: () -> Unit,
     dailyPosterCount: Int = 0,
     lastPosterProviderLabel: String = "",
+    lastAiProviderBadge: String = "",
+    quotaSaverMode: Boolean = true,
+    onToggleQuotaSaver: (Boolean) -> Unit = {},
+    onOpenManualMcqEditor: () -> Unit = {},
     hasCustomBotApiUrl: Boolean = false,
     hasWebhookConfigured: Boolean = false,
     onScheduleNotice: ((Long, Boolean) -> Unit)? = null,
@@ -191,25 +196,48 @@ fun ComposeStageCard(
             modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(
-                    text = when (form.contentType) {
-                        ContentType.GALLERY_MEDIA -> "1. Share Gallery Photo or Video"
-                        ContentType.NOTICE -> "1. Send Text Directly to Group"
-                        ContentType.MCQ_QUIZ -> "1. Draft with AI"
-                    },
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = when (form.contentType) {
-                        ContentType.GALLERY_MEDIA -> "Upload photos or videos directly from your gallery to Telegram with live progress."
-                        ContentType.NOTICE -> "Type your message below and send it straight to the verified Telegram group."
-                        ContentType.MCQ_QUIZ -> "Generated content opens in temporary memory for your approval before touching Telegram."
-                    },
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.Top
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = when (form.contentType) {
+                            ContentType.GALLERY_MEDIA -> "1. Share Gallery Photo or Video"
+                            ContentType.NOTICE -> "1. Send Text Directly to Group"
+                            ContentType.MCQ_QUIZ -> "1. Draft with AI"
+                        },
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = when (form.contentType) {
+                            ContentType.GALLERY_MEDIA -> "Upload photos or videos directly from your gallery to Telegram with live progress."
+                            ContentType.NOTICE -> "Type your message below and send it straight to the verified Telegram group."
+                            ContentType.MCQ_QUIZ -> "Generated content opens in temporary memory for your approval before touching Telegram."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (lastAiProviderBadge.isNotBlank() && form.contentType != ContentType.GALLERY_MEDIA) {
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        modifier = Modifier.testTag("ai_provider_badge")
+                    ) {
+                        Text(
+                            text = lastAiProviderBadge,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
             }
 
             SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
@@ -312,6 +340,9 @@ fun ComposeStageCard(
             )
 
             if (form.contentType == ContentType.NOTICE) {
+                var showPosterPanel by remember {
+                    mutableStateOf(composerPoster != null || isGeneratingPoster || posterErrorInfo != null)
+                }
                 if (onScheduleNotice != null) {
                     InlineScheduleControl(
                         sectionLabel = "Notice",
@@ -319,6 +350,45 @@ fun ComposeStageCard(
                         disabledHint = "Enter message text above first.",
                         hasWebhookConfigured = hasWebhookConfigured,
                         onSchedule = onScheduleNotice
+                    )
+                }
+                OutlinedButton(
+                    onClick = { showPosterPanel = !showPosterPanel },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("toggle_poster_panel_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Image,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        if (showPosterPanel) "Hide AI Poster Generator" else "AI Poster Generator (Optional)"
+                    )
+                }
+                if (showPosterPanel) {
+                    PosterGeneratorPanel(
+                        selectedModel = form.selectedPosterModel,
+                        posterPrompt = form.posterPrompt,
+                        poster = composerPoster,
+                        isGenerating = isGeneratingPoster,
+                        isEnhancing = isEnhancingPoster,
+                        errorInfo = posterErrorInfo,
+                        dailyPosterCount = dailyPosterCount,
+                        lastPosterProviderLabel = lastPosterProviderLabel,
+                        hasWebhookConfigured = hasWebhookConfigured,
+                        onSchedulePoster = onSchedulePoster,
+                        onSelectModel = onSelectPosterModel,
+                        onPromptChange = onPosterPromptChange,
+                        onEnhancePromptClick = onEnhancePosterPromptClick,
+                        onGenerateClick = onGeneratePosterClick,
+                        onSwitchFallbackModel = onSwitchFallbackPosterModel,
+                        onDownloadPoster = onDownloadPosterClick,
+                        onApprovePoster = onApprovePosterClick,
+                        onRemovePoster = onRemovePosterClick
                     )
                 }
             } else {
@@ -381,9 +451,45 @@ fun ComposeStageCard(
                     }
                     if (form.quizQuestionCount > 10) {
                         Text(
-                            text = "Large batch (${form.quizQuestionCount} polls) sends rapidly with 250ms spacing & smart rate-limit retry.",
+                            text = "Large batch (${form.quizQuestionCount} polls) sends smoothly with 300ms spacing & smart rate-limit retry.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                // Quota Saver vs Turbo Mode compact pill bar
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (quotaSaverMode) "Quota Saver ON (limit: 20 safe)" else "Turbo Mode ON (parallel)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (quotaSaverMode) "6 photos/call • sequential (1 request at a time)" else "3 photos/call • 3 parallel batches",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = quotaSaverMode,
+                            onCheckedChange = onToggleQuotaSaver,
+                            modifier = Modifier.testTag("mcq_quota_saver_switch")
                         )
                     }
                 }
@@ -404,25 +510,40 @@ fun ComposeStageCard(
             if (!errorMessage.isNullOrBlank()) {
                 Surface(
                     shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.errorContainer
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    contentColor = MaterialTheme.colorScheme.onErrorContainer
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(12.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.ErrorOutline,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onErrorContainer
-                        )
-                        Text(
-                            text = errorMessage,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer
-                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                        }
+                        if (form.contentType == ContentType.MCQ_QUIZ) {
+                            OutlinedButton(
+                                onClick = onOpenManualMcqEditor,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("open_manual_mcq_editor_button")
+                            ) {
+                                Text("Create / Edit MCQs Manually")
+                            }
+                        }
                     }
                 }
             }
@@ -608,6 +729,7 @@ fun TemporaryPreviewCard(
     onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
     onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
     onCancelGeneration: () -> Unit = {},
+    lastAiProviderBadge: String = "",
     onRejectAndClear: () -> Unit,
     onProceedToApproval: () -> Unit,
     modifier: Modifier = Modifier
@@ -619,6 +741,7 @@ fun TemporaryPreviewCard(
         Surface(
             shape = MaterialTheme.shapes.medium,
             color = MaterialTheme.colorScheme.secondaryContainer,
+            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f))
         ) {
             Row(
@@ -635,7 +758,11 @@ fun TemporaryPreviewCard(
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "Temporary Preview (RAM Only)",
+                        text = if (lastAiProviderBadge.isNotBlank()) {
+                            "Temporary Preview • $lastAiProviderBadge"
+                        } else {
+                            "Temporary Preview (RAM Only)"
+                        },
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSecondaryContainer
                     )
@@ -851,6 +978,42 @@ private fun NoticePreviewEditor(
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
             )
+
+            var showPreviewPoster by remember(notice.poster != null) {
+                mutableStateOf(notice.poster != null || isGeneratingPoster || posterErrorInfo != null)
+            }
+            OutlinedButton(
+                onClick = { showPreviewPoster = !showPreviewPoster },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+            ) {
+                Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(if (showPreviewPoster) "Hide AI Poster Generator" else "AI Poster Generator (Optional)")
+            }
+            if (showPreviewPoster) {
+                PosterGeneratorPanel(
+                    selectedModel = selectedPosterModel,
+                    posterPrompt = posterPrompt,
+                    poster = notice.poster,
+                    isGenerating = isGeneratingPoster,
+                    isEnhancing = isEnhancingPoster,
+                    errorInfo = posterErrorInfo,
+                    dailyPosterCount = dailyPosterCount,
+                    lastPosterProviderLabel = lastPosterProviderLabel,
+                    hasWebhookConfigured = hasWebhookConfigured,
+                    onSchedulePoster = onSchedulePoster,
+                    onSelectModel = onSelectPosterModel,
+                    onPromptChange = onPosterPromptChange,
+                    onEnhancePromptClick = onEnhancePosterPrompt,
+                    onGenerateClick = onGeneratePoster,
+                    onSwitchFallbackModel = onSwitchFallbackPosterModel,
+                    onDownloadPoster = onDownloadPoster,
+                    onApprovePoster = onApprovePoster,
+                    onRemovePoster = onRemovePoster
+                )
+            }
 
             if (onScheduleNotice != null) {
                 InlineScheduleControl(

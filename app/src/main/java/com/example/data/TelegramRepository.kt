@@ -380,7 +380,7 @@ class TelegramRepository {
         var firstMessageId = 0L
 
         for ((idx, chunkText) in chunks.withIndex()) {
-            if (idx > 0) kotlinx.coroutines.delay(150L)
+            if (idx > 0) kotlinx.coroutines.delay(300L)
             val chunkRes = sendMessageWith429Retry(
                 initialChatId = activeChatId,
                 text = chunkText,
@@ -421,7 +421,7 @@ class TelegramRepository {
         val chunks = TelegramMessageFormatter.splitPlainTextChunks(cleanText)
         var firstMessageId = 0L
         for ((idx, chunkText) in chunks.withIndex()) {
-            if (idx > 0) kotlinx.coroutines.delay(150L)
+            if (idx > 0) kotlinx.coroutines.delay(300L)
             val chunkRes = sendMessageWith429Retry(
                 initialChatId = activeChatId,
                 text = chunkText,
@@ -504,7 +504,7 @@ class TelegramRepository {
             if (needsFollowUp) {
                 val chunks = TelegramMessageFormatter.splitPlainTextChunks(fullText)
                 for ((idx, chunkText) in chunks.withIndex()) {
-                    if (idx > 0) kotlinx.coroutines.delay(150L)
+                    if (idx > 0) kotlinx.coroutines.delay(300L)
                     sendMessageWith429Retry(
                         initialChatId = cleanChatId,
                         text = chunkText,
