@@ -32,6 +32,7 @@ import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Quiz
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -162,6 +163,8 @@ fun ComposeStageCard(
     quotaSaverMode: Boolean = true,
     onToggleQuotaSaver: (Boolean) -> Unit = {},
     onOpenManualMcqEditor: () -> Unit = {},
+    onParseOfflineQuizClick: () -> Unit = {},
+    onLoadSampleMcqClick: () -> Unit = {},
     hasCustomBotApiUrl: Boolean = false,
     hasWebhookConfigured: Boolean = false,
     onScheduleNotice: ((Long, Boolean) -> Unit)? = null,
@@ -206,7 +209,7 @@ fun ComposeStageCard(
                         text = when (form.contentType) {
                             ContentType.GALLERY_MEDIA -> "1. Share Gallery Photo or Video"
                             ContentType.NOTICE -> "1. Send Text Directly to Group"
-                            ContentType.MCQ_QUIZ -> "1. Draft with AI"
+                            ContentType.MCQ_QUIZ -> "1. Paste Text → Auto Quiz"
                         },
                         style = MaterialTheme.typography.headlineSmall,
                         color = MaterialTheme.colorScheme.onSurface
@@ -215,25 +218,30 @@ fun ComposeStageCard(
                         text = when (form.contentType) {
                             ContentType.GALLERY_MEDIA -> "Upload photos or videos directly from your gallery to Telegram with live progress."
                             ContentType.NOTICE -> "Type your message below and send it straight to the verified Telegram group."
-                            ContentType.MCQ_QUIZ -> "Generated content opens in temporary memory for your approval before touching Telegram."
+                            ContentType.MCQ_QUIZ -> "100% offline & zero API needed. Supports Hindi, Hinglish & English formats instantly."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                if (lastAiProviderBadge.isNotBlank() && form.contentType != ContentType.GALLERY_MEDIA) {
+                val badgeText = when {
+                    form.contentType == ContentType.MCQ_QUIZ -> "Zero-API • Offline"
+                    lastAiProviderBadge.isNotBlank() && form.contentType != ContentType.GALLERY_MEDIA -> lastAiProviderBadge
+                    else -> ""
+                }
+                if (badgeText.isNotBlank()) {
                     Spacer(modifier = Modifier.width(8.dp))
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                        color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.72f),
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.45f)),
                         modifier = Modifier.testTag("ai_provider_badge")
                     ) {
                         Text(
-                            text = lastAiProviderBadge,
+                            text = badgeText,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            color = MaterialTheme.colorScheme.onTertiaryContainer,
                             modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                         )
                     }
@@ -284,65 +292,48 @@ fun ComposeStageCard(
                     onScheduleGallery = onScheduleGallery,
                     onProceedToPreviewClick = onProceedGalleryToPreviewClick
                 )
-            } else {
-
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "Quick Starters",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    starterPrompts.forEach { prompt ->
-                        AssistChip(
-                            onClick = { onTopicChange(prompt) },
-                            label = {
-                                Text(
-                                    text = prompt,
-                                    maxLines = 1,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                        )
-                    }
-                }
-            }
-
-            OutlinedTextField(
-                value = form.topicPrompt,
-                onValueChange = onTopicChange,
-                label = {
-                    Text(
-                        when {
-                            form.contentType == ContentType.NOTICE -> "Notice / Message Text"
-                            quizSourceImages.isNotEmpty() -> "Extra Focus Instructions (Optional)"
-                            else -> "MCQ Subject & Focus Areas"
-                        }
-                    )
-                },
-                placeholder = {
-                    Text(
-                        when {
-                            form.contentType == ContentType.NOTICE -> "Type your announcement or message to send straight to the group…"
-                            quizSourceImages.isNotEmpty() -> "e.g., Focus on formulas or definitions across all notes pages"
-                            else -> "e.g., Python decorators, generators, and time complexity"
-                        }
-                    )
-                },
-                minLines = if (form.contentType == ContentType.NOTICE) 4 else 3,
-                maxLines = 8,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("topic_prompt_input")
-            )
-
-            if (form.contentType == ContentType.NOTICE) {
+            } else if (form.contentType == ContentType.NOTICE) {
                 var showPosterPanel by remember {
                     mutableStateOf(composerPoster != null || isGeneratingPoster || posterErrorInfo != null)
                 }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "Quick Starters",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        starterPrompts.forEach { prompt ->
+                            AssistChip(
+                                onClick = { onTopicChange(prompt) },
+                                label = {
+                                    Text(
+                                        text = prompt,
+                                        maxLines = 1,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = form.topicPrompt,
+                    onValueChange = onTopicChange,
+                    label = { Text("Notice / Message Text") },
+                    placeholder = { Text("Type your announcement or message to send straight to the group…") },
+                    minLines = 4,
+                    maxLines = 8,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("topic_prompt_input")
+                )
+
                 if (onScheduleNotice != null) {
                     InlineScheduleControl(
                         sectionLabel = "Notice",
@@ -352,6 +343,7 @@ fun ComposeStageCard(
                         onSchedule = onScheduleNotice
                     )
                 }
+
                 OutlinedButton(
                     onClick = { showPosterPanel = !showPosterPanel },
                     modifier = Modifier
@@ -391,135 +383,17 @@ fun ComposeStageCard(
                         onRemovePoster = onRemovePosterClick
                     )
                 }
-            } else {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "Difficulty Level",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        QuizDifficulty.entries.forEach { difficulty ->
-                            FilterChip(
-                                selected = form.quizDifficulty == difficulty,
-                                onClick = { onSelectDifficulty(difficulty) },
-                                label = { Text(difficulty.label) }
-                            )
-                        }
-                    }
-                }
 
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Questions in Temporary Batch",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = "${form.quizQuestionCount} / 20 poll(s)",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    Slider(
-                        value = form.quizQuestionCount.toFloat(),
-                        onValueChange = { onQuestionCountChange(it.roundToInt()) },
-                        valueRange = 1f..20f,
-                        steps = 18,
-                        modifier = Modifier.testTag("quiz_count_slider")
-                    )
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        listOf(5, 10, 15, 20).forEach { preset ->
-                            FilterChip(
-                                selected = form.quizQuestionCount == preset,
-                                onClick = { onQuestionCountChange(preset) },
-                                label = { Text("$preset Quizzes") },
-                                modifier = Modifier.testTag("quiz_count_preset_$preset")
-                            )
-                        }
-                    }
-                    if (form.quizQuestionCount > 10) {
-                        Text(
-                            text = "Large batch (${form.quizQuestionCount} polls) sends smoothly with 300ms spacing & smart rate-limit retry.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-
-                // Quota Saver vs Turbo Mode compact pill bar
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                    contentColor = MaterialTheme.colorScheme.onSurface,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = if (quotaSaverMode) "Quota Saver ON (limit: 20 safe)" else "Turbo Mode ON (parallel)",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = if (quotaSaverMode) "6 photos/call • sequential (1 request at a time)" else "3 photos/call • 3 parallel batches",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Switch(
-                            checked = quotaSaverMode,
-                            onCheckedChange = onToggleQuotaSaver,
-                            modifier = Modifier.testTag("mcq_quota_saver_switch")
-                        )
-                    }
-                }
-
-                ImageToMcqUploadPanel(
-                    sourceImages = quizSourceImages,
-                    isLoading = isLoadingSourceImage,
-                    loadProgressLabel = sourceImageLoadProgress,
-                    compressionBadge = sourceImageCompressionBadge,
-                    errorMessage = sourceImageError,
-                    onPickGalleryClick = onPickQuizImagesGalleryClick,
-                    onPickFolderClick = onPickQuizImagesFolderClick,
-                    onRemoveImageById = onRemoveQuizImageByIdClick,
-                    onClearAllClick = onClearAllQuizImagesClick
-                )
-            }
-
-            if (!errorMessage.isNullOrBlank()) {
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                if (!errorMessage.isNullOrBlank()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
                     ) {
                         Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -534,21 +408,9 @@ fun ComposeStageCard(
                                 color = MaterialTheme.colorScheme.onErrorContainer
                             )
                         }
-                        if (form.contentType == ContentType.MCQ_QUIZ) {
-                            OutlinedButton(
-                                onClick = onOpenManualMcqEditor,
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("open_manual_mcq_editor_button")
-                            ) {
-                                Text("Create / Edit MCQs Manually")
-                            }
-                        }
                     }
                 }
-            }
 
-            if (form.contentType == ContentType.NOTICE) {
                 Button(
                     onClick = onSendDirectNoticeClick,
                     modifier = Modifier
@@ -565,28 +427,311 @@ fun ComposeStageCard(
                     Text("Send Directly to Group")
                 }
             } else {
+                // PRIMARY DEFAULT: 100% AI-Free Offline "Paste Text → Auto Quiz Builder"
+                var showOptionalAiTools by remember { mutableStateOf(false) }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Paste Questions (Zero-API)",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    TextButton(
+                        onClick = onLoadSampleMcqClick,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("load_sample_mcq_button")
+                    ) {
+                        Text("Load Sample Format", maxLines = 1)
+                    }
+                }
+
+                OutlinedTextField(
+                    value = form.topicPrompt,
+                    onValueChange = onTopicChange,
+                    label = { Text("Paste Hindi, Hinglish, or English MCQs") },
+                    placeholder = {
+                        Text(
+                            "1. Question text\n(A) Option 1\n(B) Option 2 *\n(C) Option 3\n(D) Option 4\nAnswer: B\nExplanation: Optional..."
+                        )
+                    },
+                    minLines = 6,
+                    maxLines = 12,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("offline_mcq_paste_input")
+                )
+
+                Text(
+                    text = "Supports 1./Q1./प्रश्न 1:, (A)/A./A)/(क)/1), Answer:/Ans:/उत्तर:/सही उत्तर: or * / ✓, and Explanation:/व्याख्या: — instant offline parsing.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                if (!errorMessage.isNullOrBlank()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ErrorOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                                Text(
+                                    text = errorMessage,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onOpenManualMcqEditor,
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("open_manual_mcq_editor_button")
+                            ) {
+                                Text("Create / Edit MCQs Manually")
+                            }
+                        }
+                    }
+                }
+
                 Button(
-                    onClick = onGenerateClick,
+                    onClick = onParseOfflineQuizClick,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp)
-                        .testTag("generate_button")
+                        .testTag("parse_offline_quiz_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.AutoAwesome,
+                        imageVector = Icons.Rounded.Poll,
                         contentDescription = null,
                         modifier = Modifier.size(19.dp)
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = if (quizSourceImages.isNotEmpty()) {
-                            "Extract & Generate from ${quizSourceImages.size} Photo(s)"
-                        } else {
-                            "Generate ${form.quizQuestionCount} Temporary MCQ(s)"
-                        }
-                    )
+                    Text("Parse into Quiz Mode")
                 }
-            }
+
+                OutlinedButton(
+                    onClick = onOpenManualMcqEditor,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("manual_quiz_builder_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Or Start Blank Manual Quiz")
+                }
+
+                HorizontalDivider()
+
+                // Collapsed Optional AI Tools Accordion (Disabled by Default)
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
+                    contentColor = MaterialTheme.colorScheme.onSurface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showOptionalAiTools = !showOptionalAiTools }
+                                .padding(horizontal = 14.dp, vertical = 12.dp)
+                                .testTag("toggle_optional_ai_tools_row"),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Column {
+                                    Text(
+                                        text = "Optional AI Tools (Disabled by Default)",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Text(
+                                        text = "AI topic generator, unlimited photo OCR & quota controls.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            Icon(
+                                imageVector = if (showOptionalAiTools) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = if (showOptionalAiTools) "Collapse optional AI tools" else "Expand optional AI tools",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        if (showOptionalAiTools) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(
+                                        text = "Difficulty Level",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        QuizDifficulty.entries.forEach { difficulty ->
+                                            FilterChip(
+                                                selected = form.quizDifficulty == difficulty,
+                                                onClick = { onSelectDifficulty(difficulty) },
+                                                label = { Text(difficulty.label) }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "Questions in Temporary Batch",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = "${form.quizQuestionCount} / 20 poll(s)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Slider(
+                                        value = form.quizQuestionCount.toFloat(),
+                                        onValueChange = { onQuestionCountChange(it.roundToInt()) },
+                                        valueRange = 1f..20f,
+                                        steps = 18,
+                                        modifier = Modifier.testTag("quiz_count_slider")
+                                    )
+                                    FlowRow(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        listOf(5, 10, 15, 20).forEach { preset ->
+                                            FilterChip(
+                                                selected = form.quizQuestionCount == preset,
+                                                onClick = { onQuestionCountChange(preset) },
+                                                label = { Text("$preset Quizzes") },
+                                                modifier = Modifier.testTag("quiz_count_preset_$preset")
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.72f),
+                                    contentColor = MaterialTheme.colorScheme.onSurface,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = if (quotaSaverMode) "Quota Saver ON (limit: 20 safe)" else "Turbo Mode ON (parallel)",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onSurface
+                                            )
+                                            Text(
+                                                text = if (quotaSaverMode) "6 photos/call • sequential (1 request at a time)" else "3 photos/call • 3 parallel batches",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Switch(
+                                            checked = quotaSaverMode,
+                                            onCheckedChange = onToggleQuotaSaver,
+                                            modifier = Modifier.testTag("mcq_quota_saver_switch")
+                                        )
+                                    }
+                                }
+
+                                ImageToMcqUploadPanel(
+                                    sourceImages = quizSourceImages,
+                                    isLoading = isLoadingSourceImage,
+                                    loadProgressLabel = sourceImageLoadProgress,
+                                    compressionBadge = sourceImageCompressionBadge,
+                                    errorMessage = sourceImageError,
+                                    onPickGalleryClick = onPickQuizImagesGalleryClick,
+                                    onPickFolderClick = onPickQuizImagesFolderClick,
+                                    onRemoveImageById = onRemoveQuizImageByIdClick,
+                                    onClearAllClick = onClearAllQuizImagesClick
+                                )
+
+                                OutlinedButton(
+                                    onClick = onGenerateClick,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(48.dp)
+                                        .testTag("generate_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.AutoAwesome,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = if (quizSourceImages.isNotEmpty()) {
+                                            "Extract from ${quizSourceImages.size} Photo(s) (AI)"
+                                        } else {
+                                            "Generate ${form.quizQuestionCount} MCQ(s) with AI"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -729,6 +874,7 @@ fun TemporaryPreviewCard(
     onSchedulePoster: ((Long, Boolean) -> Unit)? = null,
     onScheduleGallery: ((Long, Boolean) -> Unit)? = null,
     onCancelGeneration: () -> Unit = {},
+    onAddMcq: () -> Unit = {},
     lastAiProviderBadge: String = "",
     onRejectAndClear: () -> Unit,
     onProceedToApproval: () -> Unit,
@@ -810,7 +956,8 @@ fun TemporaryPreviewCard(
                     onRetryFailedBatch = onRetryFailedBatch,
                     onCancelStreaming = onCancelGeneration,
                     onUpdateMcq = onUpdateMcq,
-                    onRemoveMcq = onRemoveMcq
+                    onRemoveMcq = onRemoveMcq,
+                    onAddMcq = onAddMcq
                 )
             }
             is EphemeralDraft.GalleryMedia -> {
@@ -1761,7 +1908,8 @@ private fun QuizPreviewEditor(
     onRetryFailedBatch: (Int) -> Unit,
     onCancelStreaming: () -> Unit = {},
     onUpdateMcq: (Int, (McqItem) -> McqItem) -> Unit,
-    onRemoveMcq: (Int) -> Unit
+    onRemoveMcq: (Int) -> Unit,
+    onAddMcq: () -> Unit = {}
 ) {
     val topicTitle = quizState.draft.topicTitle
     val extractedConcepts = quizState.draft.extractedConcepts
@@ -2179,6 +2327,22 @@ private fun QuizPreviewEditor(
                     )
                 }
             }
+        }
+
+        OutlinedButton(
+            onClick = onAddMcq,
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .testTag("add_mcq_question_button")
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("Add Question")
         }
     }
 }

@@ -739,6 +739,8 @@ private fun WorkflowStageContent(
                     quotaSaverMode = quotaSaverMode,
                     onToggleQuotaSaver = viewModel::setQuotaSaverMode,
                     onOpenManualMcqEditor = viewModel::startManualMcqEditor,
+                    onParseOfflineQuizClick = viewModel::parsePastedMcqsOffline,
+                    onLoadSampleMcqClick = viewModel::loadSampleMcqFormat,
                     hasCustomBotApiUrl = hasCustomBotApiUrl,
                     hasWebhookConfigured = hasWebhookConfigured,
                     onScheduleNotice = viewModel::scheduleNoticeJob,
@@ -790,6 +792,7 @@ private fun WorkflowStageContent(
                     onSchedulePoster = viewModel::schedulePosterJob,
                     onScheduleGallery = viewModel::scheduleGalleryJob,
                     onCancelGeneration = viewModel::cancelActiveGeneration,
+                    onAddMcq = viewModel::addBlankMcqItemInMemory,
                     lastAiProviderBadge = lastAiProviderBadge,
                     onRejectAndClear = onRequestDiscard,
                     onProceedToApproval = viewModel::proceedToAdminApproval

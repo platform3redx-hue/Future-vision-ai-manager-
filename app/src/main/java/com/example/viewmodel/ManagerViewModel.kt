@@ -36,6 +36,7 @@ import com.example.model.GeneratedPoster
 import com.example.model.McqItem
 import com.example.model.NoticeCategory
 import com.example.model.NoticeDraft
+import com.example.model.OfflineMcqParser
 import com.example.model.PollLeaderboardCalculator
 import com.example.model.PollResultsSummary
 import com.example.model.PosterErrorInfo
@@ -501,6 +502,56 @@ class ManagerViewModel(
                 "Turbo Mode ON: 3 parallel Vision batches."
             }
         }
+    }
+
+    fun loadSampleMcqFormat() {
+        _formState.update { it.copy(topicPrompt = OfflineMcqParser.SAMPLE_TEXT) }
+        _generationError.value = null
+        _toastMessage.value = "Sample Hindi + English format loaded. Tap 'Parse into Quiz Mode'!"
+    }
+
+    fun parsePastedMcqsOffline() {
+        val rawText = _formState.value.topicPrompt
+        val parsed = OfflineMcqParser.parse(
+            rawText = rawText,
+            fallbackTitle = "Pasted MCQ Quiz"
+        ).getOrElse { err ->
+            _generationError.value = err.localizedMessage
+                ?: "Could not parse questions. Tap 'Load Sample Format' to see supported formats."
+            return
+        }
+        _generationError.value = null
+        _lastAiProviderBadge.value = "Offline Zero-API"
+        _workflowStage.value = WorkflowStage.TemporaryPreview(
+            EphemeralDraft.Quiz(
+                draft = parsed.draft,
+                publishMode = _formState.value.quizPublishMode
+            )
+        )
+        _toastMessage.value = if (parsed.warningMessages.isNotEmpty()) {
+            "Parsed ${parsed.draft.items.size} MCQ(s) in ${parsed.elapsedMs} ms (${parsed.warningMessages.size} length warning(s))."
+        } else {
+            "Parsed ${parsed.draft.items.size} MCQ(s) offline in ${parsed.elapsedMs} ms!"
+        }
+    }
+
+    fun addBlankMcqItemInMemory() {
+        val stage = _workflowStage.value as? WorkflowStage.TemporaryPreview ?: return
+        val currentDraft = stage.draft as? EphemeralDraft.Quiz ?: return
+        val nextNum = currentDraft.draft.items.size + 1
+        val newItem = McqItem(
+            question = "$nextNum. New question",
+            options = listOf("Option A", "Option B", "Option C", "Option D"),
+            correctOptionIndex = 0,
+            explanation = ""
+        )
+        _workflowStage.value = WorkflowStage.TemporaryPreview(
+            currentDraft.copy(
+                draft = currentDraft.draft.copy(
+                    items = currentDraft.draft.items + newItem
+                )
+            )
+        )
     }
 
     fun startManualMcqEditor() {
