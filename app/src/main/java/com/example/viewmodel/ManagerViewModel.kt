@@ -142,6 +142,7 @@ data class PollResultsUiState(
     val totalSyncedAnswers: Int = 0,
     val lastPollAnswerOffset: Long? = null,
     val isSyncing: Boolean = false,
+    val isRegrading: Boolean = false,
     val syncStatusMessage: String? = null,
     val syncError: String? = null
 )
@@ -643,7 +644,16 @@ class ManagerViewModel(
                         nextOffset = batch.nextOffset
                     )
                     val statusMsg = when {
-                        applied > 0 -> "Synced $applied student response(s) from Telegram."
+                        applied.appliedCount > 0 || applied.retractedCount > 0 -> buildString {
+                            append("Synced ${applied.matchedCount} matched vote(s)")
+                            if (applied.unmatchedCount > 0) {
+                                append(" • ${applied.unmatchedCount} unmatched/legacy")
+                            }
+                            if (applied.retractedCount > 0) {
+                                append(" • ${applied.retractedCount} unvoted/retracted")
+                            }
+                            append(" (Tracked: ${applied.trackedCount}).")
+                        }
                         batch.rawUpdateCount > 0 -> "Checked ${batch.rawUpdateCount} update(s); no new quiz votes found."
                         else -> "Up to date — no new poll answers waiting in Telegram."
                     }
@@ -668,19 +678,55 @@ class ManagerViewModel(
         }
     }
 
+    fun regradeSavedPollResponses() {
+        if (_pollResultsState.value.isRegrading) return
+        viewModelScope.launch {
+            _pollResultsState.update {
+                it.copy(isRegrading = true, syncError = null, syncStatusMessage = null)
+            }
+            val res = pollResultsStore.regradeSavedResponses()
+            val msg = buildString {
+                append("Re-graded! Tracked: ${res.trackedCount} | Matched: ${res.matchedCount} | Unmatched: ${res.unmatchedCount}")
+                if (res.retractedRemovedCount > 0) {
+                    append(" (removed ${res.retractedRemovedCount} empty vote(s))")
+                }
+            }
+            _pollResultsState.update {
+                it.copy(
+                    isRegrading = false,
+                    syncStatusMessage = msg,
+                    syncError = null
+                )
+            }
+        }
+    }
+
     fun deleteResultsData(selectedTopicOnly: Boolean) {
         viewModelScope.launch {
             val target = if (selectedTopicOnly) _pollResultsState.value.selectedTopic else TOPIC_ALL_QUIZZES
             pollResultsStore.deleteTopicData(target)
             val msg = if (target == TOPIC_ALL_QUIZZES) {
-                "Cleared all local quiz tracking records (Telegram polls remain untouched)."
+                "Cleared saved student responses. Persistent Answer Keys remain safely stored."
             } else {
-                "Deleted local tracking data for \"$target\" (Telegram polls remain untouched)."
+                "Cleared saved responses for \"$target\". Answer Keys remain safely stored."
             }
             _pollResultsState.update {
                 it.copy(
                     selectedTopic = if (selectedTopicOnly) TOPIC_ALL_QUIZZES else it.selectedTopic,
                     syncStatusMessage = msg,
+                    syncError = null
+                )
+            }
+        }
+    }
+
+    fun resetTrackedAnswerKeys() {
+        viewModelScope.launch {
+            pollResultsStore.resetAnswerKeys()
+            _pollResultsState.update {
+                it.copy(
+                    selectedTopic = TOPIC_ALL_QUIZZES,
+                    syncStatusMessage = "Reset persistent Answer Keys registry. Remaining responses moved to Unmatched / Legacy.",
                     syncError = null
                 )
             }
@@ -1446,7 +1492,9 @@ class ManagerViewModel(
                             options = item.options.map { it.trim() },
                             correctOptionId = item.correctOptionIndex,
                             targetChatId = chatId,
-                            publishedAtEpochMs = System.currentTimeMillis()
+                            publishedAtEpochMs = System.currentTimeMillis(),
+                            quizBatchId = "single_${System.currentTimeMillis()}",
+                            isAnonymous = false
                         )
                     )
                 }
@@ -1745,6 +1793,7 @@ class ManagerViewModel(
                     val errors = draftToPublish.itemErrors.toMutableMap()
                     val pendingPollRecords = mutableListOf<PublishedPollRecord>()
                     val topicLabel = draftToPublish.draft.topicTitle.trim().ifBlank { "General Quiz" }
+                    val quizBatchId = "batch_${System.currentTimeMillis()}"
                     var firstMessageId: Long? = null
                     var sentInThisAttempt = 0
                     var failureCount = 0
@@ -1860,7 +1909,9 @@ class ManagerViewModel(
                                         options = items[index].options.map { it.trim() },
                                         correctOptionId = items[index].correctOptionIndex,
                                         targetChatId = activeChatId,
-                                        publishedAtEpochMs = System.currentTimeMillis()
+                                        publishedAtEpochMs = System.currentTimeMillis(),
+                                        quizBatchId = quizBatchId,
+                                        isAnonymous = false
                                     )
                                 )
                                 alreadyPublished.add(index)
@@ -2309,7 +2360,9 @@ class ManagerViewModel(
                                                 options = item.options.map { it.trim() },
                                                 correctOptionId = item.correctOptionIndex,
                                                 targetChatId = jobChatId,
-                                                publishedAtEpochMs = System.currentTimeMillis()
+                                                publishedAtEpochMs = System.currentTimeMillis(),
+                                                quizBatchId = "sched_${job.id}",
+                                                isAnonymous = false
                                             )
                                         )
                                     }

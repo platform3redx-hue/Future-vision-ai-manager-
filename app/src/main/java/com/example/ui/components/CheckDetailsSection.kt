@@ -27,9 +27,12 @@ import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Groups
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Poll
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -75,17 +78,21 @@ fun CheckDetailsSection(
     isBotTokenConfigured: Boolean,
     botTokenValidationError: String?,
     onSyncLiveResults: () -> Unit,
+    onRegradeSavedResponses: () -> Unit = {},
     onSelectTopic: (String) -> Unit,
     onCopyLeaderboard: () -> Unit,
     onDeleteTopicData: (Boolean) -> Unit,
+    onResetAnswerKeys: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var topicMenuExpanded by remember { mutableStateOf(false) }
     var expandedStudentId by remember { mutableStateOf<Long?>(null) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showResetKeysDialog by remember { mutableStateOf(false) }
 
     val isSpecificTopic = state.selectedTopic != TOPIC_ALL_QUIZZES
-    val hasAnyLocalData = state.totalPublishedPolls > 0 || state.totalSyncedAnswers > 0
+    val hasAnyResponses = state.totalSyncedAnswers > 0
+    val hasAnyKeys = state.summary.trackedPollCount > 0 || state.totalPublishedPolls > 0
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -121,7 +128,8 @@ fun CheckDetailsSection(
                     }
                     Surface(
                         shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.tertiaryContainer
+                        color = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
@@ -129,10 +137,10 @@ fun CheckDetailsSection(
                             horizontalArrangement = Arrangement.spacedBy(4.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Visibility,
+                                imageVector = Icons.Rounded.Lock,
                                 contentDescription = null,
                                 tint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                modifier = Modifier.size(14.dp)
+                                modifier = Modifier.size(13.dp)
                             )
                             Text(
                                 text = "Non-Anon",
@@ -187,18 +195,59 @@ fun CheckDetailsSection(
                     }
                 }
 
+                OutlinedButton(
+                    onClick = onRegradeSavedResponses,
+                    enabled = !state.isRegrading && (hasAnyResponses || hasAnyKeys),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("regrade_responses_button")
+                ) {
+                    if (state.isRegrading) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Re-grading…")
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Re-grade Saved Responses")
+                    }
+                }
+
+                // Compact diagnostic debug line
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("poll_debug_line")
+                ) {
+                    Text(
+                        text = "Tracked: ${state.summary.trackedPollCount}  |  Matched: ${state.summary.matchedResponseCount}  |  Unmatched: ${state.summary.unmatchedResponseCount}  |  Offset: ${state.lastPollAnswerOffset?.toString() ?: "Start"}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     MetaInfoPill(
-                        label = "Offset: ${state.lastPollAnswerOffset?.toString() ?: "Start"}"
+                        label = "Non-Anonymous (Tracked)"
                     )
                     MetaInfoPill(
-                        label = "Tracked Polls: ${state.totalPublishedPolls}"
-                    )
-                    MetaInfoPill(
-                        label = "Responses: ${state.totalSyncedAnswers}"
+                        label = "Saved Votes: ${state.totalSyncedAnswers}"
                     )
                 }
 
@@ -333,6 +382,62 @@ fun CheckDetailsSection(
                     )
                 }
 
+                // Matched Correct / Wrong / Accuracy Strip
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatChip(
+                        label = "✓ Correct: ${state.summary.totalCorrect}",
+                        bgColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        fgColor = MaterialTheme.colorScheme.onTertiaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatChip(
+                        label = "✗ Wrong: ${state.summary.totalWrong}",
+                        bgColor = MaterialTheme.colorScheme.errorContainer,
+                        fgColor = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                    StatChip(
+                        label = "Accuracy: ${state.summary.overallAccuracyPercent}%",
+                        bgColor = MaterialTheme.colorScheme.primaryContainer,
+                        fgColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // Separate Unmatched / Legacy Polls notice (never silently graded as Wrong 0%)
+                if (state.summary.unmatchedPollCount > 0 || state.summary.unmatchedResponseCount > 0) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("unmatched_polls_notice")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Unmatched / Legacy Polls: ${state.summary.unmatchedPollCount} poll(s) (${state.summary.unmatchedResponseCount} vote(s)). These are separated from scores and NOT counted as Wrong (0%). Only quizzes sent from this app with tracked answer keys are graded.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                }
+
                 // Action Buttons
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -365,7 +470,7 @@ fun CheckDetailsSection(
 
                     OutlinedButton(
                         onClick = { showDeleteDialog = true },
-                        enabled = hasAnyLocalData,
+                        enabled = hasAnyResponses,
                         colors = ButtonDefaults.outlinedButtonColors(
                             contentColor = MaterialTheme.colorScheme.error
                         ),
@@ -382,9 +487,36 @@ fun CheckDetailsSection(
                         )
                         Spacer(modifier = Modifier.width(4.dp))
                         Text(
-                            text = if (isSpecificTopic) "Delete Topic" else "Clear Data",
+                            text = if (isSpecificTopic) "Clear Topic" else "Clear Data",
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // Explicit Answer Key Registry Reset action (separate from normal Clear Data)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Answer keys stay safe on Clear Data.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = { showResetKeysDialog = true },
+                        enabled = hasAnyKeys,
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("reset_answer_keys_button")
+                    ) {
+                        Text(
+                            text = "Reset Answer Keys",
+                            color = if (hasAnyKeys) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
                 }
@@ -464,14 +596,14 @@ fun CheckDetailsSection(
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
             title = {
-                Text(if (isSpecificTopic) "Delete Topic Data?" else "Clear All Quiz Results?")
+                Text(if (isSpecificTopic) "Clear Topic Responses?" else "Clear Saved Student Responses?")
             },
             text = {
                 Text(
                     if (isSpecificTopic) {
-                        "This removes local poll records and student scores for \"${state.selectedTopic}\" from this device only. Published Telegram polls remain untouched."
+                        "This removes saved student votes for \"${state.selectedTopic}\" from this device. Your persistent Answer Keys stay safely saved so future syncs still grade accurately."
                     } else {
-                        "This removes all locally stored quiz poll records and student scores from this device only. Published Telegram polls remain untouched."
+                        "This clears saved student responses from this device. Your persistent Answer Keys registry (trackedPolls) is NOT wiped — use Reset Answer Keys only if you want to erase answer keys."
                     }
                 )
             },
@@ -484,13 +616,44 @@ fun CheckDetailsSection(
                     }
                 ) {
                     Text(
-                        text = if (isSpecificTopic) "Delete Topic" else "Clear All",
+                        text = if (isSpecificTopic) "Clear Topic" else "Clear Responses",
                         color = MaterialTheme.colorScheme.error
                     )
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showResetKeysDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetKeysDialog = false },
+            title = { Text("Reset Persistent Answer Keys?") },
+            text = {
+                Text(
+                    "This permanently erases all ${state.summary.trackedPollCount} stored poll answer key(s) from this device. Any remaining saved votes will move to Unmatched / Legacy Polls instead of being graded. Telegram polls are untouched."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showResetKeysDialog = false
+                        expandedStudentId = null
+                        onResetAnswerKeys()
+                    }
+                ) {
+                    Text(
+                        text = "Reset Answer Keys",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetKeysDialog = false }) {
                     Text("Cancel")
                 }
             }

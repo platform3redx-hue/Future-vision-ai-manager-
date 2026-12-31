@@ -389,9 +389,11 @@ fun ManagerScreen(
                                 isBotTokenConfigured = viewModel.isBotTokenConfigured,
                                 botTokenValidationError = viewModel.botTokenValidationError,
                                 onSyncLiveResults = viewModel::syncLivePollResults,
+                                onRegradeSavedResponses = viewModel::regradeSavedPollResponses,
                                 onSelectTopic = viewModel::selectResultsTopic,
                                 onCopyLeaderboard = handleCopyLeaderboard,
-                                onDeleteTopicData = viewModel::deleteResultsData
+                                onDeleteTopicData = viewModel::deleteResultsData,
+                                onResetAnswerKeys = viewModel::resetTrackedAnswerKeys
                             )
                         }
                         Spacer(modifier = Modifier.height(16.dp))
@@ -491,9 +493,11 @@ fun ManagerScreen(
                                         isBotTokenConfigured = viewModel.isBotTokenConfigured,
                                         botTokenValidationError = viewModel.botTokenValidationError,
                                         onSyncLiveResults = viewModel::syncLivePollResults,
+                                        onRegradeSavedResponses = viewModel::regradeSavedPollResponses,
                                         onSelectTopic = viewModel::selectResultsTopic,
                                         onCopyLeaderboard = handleCopyLeaderboard,
-                                        onDeleteTopicData = viewModel::deleteResultsData
+                                        onDeleteTopicData = viewModel::deleteResultsData,
+                                        onResetAnswerKeys = viewModel::resetTrackedAnswerKeys
                                     )
                                 }
                             }

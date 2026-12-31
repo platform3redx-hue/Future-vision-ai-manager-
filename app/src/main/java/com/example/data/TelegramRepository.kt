@@ -1009,7 +1009,7 @@ class TelegramRepository {
                 if (parsed.isSuccess) {
                     val result = parsed.getOrThrow()
                     val pollId = result.poll?.id.orEmpty().ifBlank { "msg_${result.messageId}" }
-                    Log.i(TAG, "MCQ poll published permanently to Telegram (HTTP ${response.code()}).")
+                    Log.i(TAG, "MCQ poll published permanently to Telegram (is_anonymous=false, HTTP ${response.code()}).")
                     return@withContext Result.success(
                         PublishedPollResult(
                             messageId = result.messageId,
